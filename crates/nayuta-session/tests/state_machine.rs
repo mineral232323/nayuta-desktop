@@ -902,3 +902,98 @@ fn auto_english_promotes_pending_consonant_word_on_space_and_respects_mode() {
     let f10 = send(&mut off_session, KeyEvent::plain(KeyCode::F10), &converter, READY);
     assert_eq!(f10.commit_text.as_deref(), Some("cmake"));
 }
+
+#[test]
+fn auto_english_returns_to_japanese_when_kana_follows_word() {
+    let converter = MockConverter::with_english(&[
+        "rust", "rustup", "cmake", "git", "linux", "poke", "nayuta", "hit", "kit", "ten",
+    ]);
+    let mut session = Session::with_options(500, AutoEnglishMode::Auto);
+
+    // "rustnobenkyouhou" → auto-switches to Latin on "rust", then commits "rust" on "no" and
+    // resumes Japanese composing for "のべんきょうほう".
+    let mut committed = Vec::new();
+    for ch in "rustnobenkyouhou".chars() {
+        let u = send(&mut session, KeyEvent::ch(ch), &converter, READY);
+        if let Some(c) = u.commit_text {
+            committed.push(c);
+        }
+    }
+    assert_eq!(committed, vec!["rust"]);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "のべんきょうほう");
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Pending-consonant words followed by a particle ("gitno", "linuxno") also split cleanly.
+    for (input, expected_en, expected_ja) in [
+        ("cmakede", "cmake", "で"),
+        ("gitno", "git", "の"),
+        ("linuxno", "linux", "の"),
+        ("rusttte", "rust", "って"),
+        ("rustkyou", "rust", "きょう"),
+        ("rustaru", "rust", "ある"),
+    ] {
+        let mut commits = Vec::new();
+        for ch in input.chars() {
+            let u = send(&mut session, KeyEvent::ch(ch), &converter, READY);
+            if let Some(c) = u.commit_text {
+                commits.push(c);
+            }
+        }
+        assert_eq!(commits, vec![expected_en], "input={input}");
+        assert_eq!(session.state(), SessionState::Composing, "input={input}");
+        assert_eq!(session.reading(), expected_ja, "input={input}");
+        send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+    }
+
+    // Valid Japanese words starting with English prefixes still never switch to Latin.
+    for (input, expected_ja) in [("gitaa", "ぎたあ"), ("tenki", "てんき"), ("kitte", "きって")] {
+        type_text(&mut session, input, &converter, READY);
+        assert_eq!(session.state(), SessionState::Composing, "input={input}");
+        assert_eq!(session.reading(), expected_ja, "input={input}");
+        send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+    }
+}
+
+#[test]
+fn auto_return_does_not_split_explicit_shift_latin_inflections_or_identifiers() {
+    let converter = MockConverter::with_english(&["rust", "rustup", "poke", "nayuta"]);
+    let mut session = Session::with_options(500, AutoEnglishMode::Auto);
+
+    // Explicit Shift+Letter enters non-auto Latin mode: proper nouns like "Pokemon" never split.
+    send_with_shift(&mut session, KeyCode::Char('P'), true, &converter);
+    let mut commits = Vec::new();
+    for ch in "okemon".chars() {
+        let u = send(&mut session, KeyEvent::ch(ch), &converter, READY);
+        if let Some(c) = u.commit_text {
+            commits.push(c);
+        }
+    }
+    assert!(commits.is_empty());
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    assert_eq!(session.reading(), "Pokemon");
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // English continuations, inflections, and code identifiers stay in LatinComposing.
+    for token in ["rustup", "rusted", "rusting", "rusty", "rust_no", "rust-no"] {
+        let mut commits = Vec::new();
+        for ch in token.chars() {
+            let u = send(&mut session, KeyEvent::ch(ch), &converter, READY);
+            if let Some(c) = u.commit_text {
+                commits.push(c);
+            }
+        }
+        assert!(commits.is_empty(), "token={token} should not split");
+        assert_eq!(session.state(), SessionState::LatinComposing, "token={token}");
+        assert_eq!(session.reading(), token, "token={token}");
+        send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+    }
+
+    // Mid-word Shift switches off auto-return so CamelCase stays intact.
+    type_text(&mut session, "rust", &converter, READY);
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    send_with_shift(&mut session, KeyCode::Char('H'), true, &converter);
+    type_text(&mut session, "ubno", &converter, READY);
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    assert_eq!(session.reading(), "rustHubno");
+}

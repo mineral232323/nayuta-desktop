@@ -134,6 +134,9 @@ pub struct Session {
     focused: usize,
     live_delay_ms: u32,
     auto_english: AutoEnglishMode,
+    /// Whether the current `LatinComposing` session was entered automatically (from lowercase
+    /// `AutoEnglishMode::Auto`) rather than explicitly via `Shift + letter`.
+    auto_latin: bool,
 }
 
 impl fmt::Debug for Session {
@@ -147,6 +150,7 @@ impl fmt::Debug for Session {
             .field("focused", &self.focused)
             .field("live_delay_ms", &self.live_delay_ms)
             .field("auto_english", &self.auto_english)
+            .field("auto_latin", &self.auto_latin)
             .finish()
     }
 }
@@ -213,6 +217,7 @@ impl Session {
             focused: 0,
             live_delay_ms,
             auto_english,
+            auto_latin: false,
         }
     }
 
@@ -281,7 +286,7 @@ impl Session {
             SessionState::Composing => {
                 self.key_composing(key, surrounding_context, converter, engine_status)
             }
-            SessionState::LatinComposing => self.key_latin(key),
+            SessionState::LatinComposing => self.key_latin(key, converter),
             SessionState::LiveConverted => {
                 self.key_live(key, surrounding_context, converter, engine_status)
             }
@@ -403,13 +408,20 @@ impl Session {
         }
     }
 
-    fn key_latin(&mut self, key: &KeyEvent) -> UiUpdate {
+    fn key_latin(&mut self, key: &KeyEvent, converter: &dyn Converter) -> UiUpdate {
         if key.modifiers.has_command() {
             return self.latin_ui(false);
         }
         match &key.code {
             KeyCode::Char(c) if is_latin_char(*c) => {
-                self.reading.push(latin_char(*c, key.modifiers.shift));
+                let ch = latin_char(*c, key.modifiers.shift);
+                if key.modifiers.shift && ch.is_ascii_uppercase() {
+                    self.auto_latin = false;
+                }
+                self.reading.push(ch);
+                if let Some(update) = self.maybe_return_to_japanese_from_latin(converter) {
+                    return update;
+                }
                 self.latin_ui(true)
             }
             KeyCode::Backspace => {
@@ -716,9 +728,67 @@ impl Session {
         }
     }
 
+    /// Returns from auto-entered `LatinComposing` to Japanese `Composing` when the user seamlessly
+    /// continues typing Japanese after an English word (e.g. `rustnobenkyouhou` → commit `rust`,
+    /// compose `のべんきょうほう`; `gitno...` → commit `git`, compose `の...`).
+    ///
+    /// Explicit `Shift + letter` Latin sessions (`auto_latin == false`) never auto-split, so
+    /// arbitrary proper nouns and identifiers (e.g. `Pokemon`, `Warhammer`, `Ratatui`) stay intact.
+    ///
+    /// Additional guards against false splits:
+    /// - valid English continuations (`rustup`, `dockerfile`, `github`) via `has_english_prefix`
+    /// - English inflections (`rusted`, `rusting`, `rusty`, `tests`) because those suffixes do not
+    ///   form pure hiragana
+    /// - identifiers / paths / numbers / CamelCase (`rust_no`, `nayuta-desktop`, `rustHub`)
+    fn maybe_return_to_japanese_from_latin(
+        &mut self,
+        converter: &dyn Converter,
+    ) -> Option<UiUpdate> {
+        if !self.auto_latin || self.auto_english == AutoEnglishMode::Off {
+            return None;
+        }
+        // Only plain alphabetic words split back into Japanese; symbols or digits indicate
+        // code, paths, identifiers, or URLs.
+        if self.reading.len() < 5 || !self.reading.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        if converter.has_english_prefix(&self.reading) {
+            return None;
+        }
+
+        // Look for the longest known English word prefix (>= 3 chars) followed by a lowercase
+        // suffix (>= 2 chars) that converts cleanly to pure hiragana with no pending buffer.
+        let total = self.reading.len();
+        for split in (3..=total - 2).rev() {
+            let (prefix, suffix) = self.reading.split_at(split);
+            if !suffix.bytes().all(|b| b.is_ascii_lowercase()) {
+                continue;
+            }
+            if converter.english_word(prefix).is_none() {
+                continue;
+            }
+            if let Some(kana) = pure_hiragana_from_romaji(suffix) {
+                let committed = prefix.to_string();
+                let raw = suffix.to_string();
+                self.reset_state();
+                self.state = SessionState::Composing;
+                self.reading = kana;
+                self.raw_romaji = raw;
+                let mut update = self.composing_ui(true);
+                update.commit_text = Some(committed);
+                return Some(update);
+            }
+        }
+        None
+    }
+
     /// Switches to `LatinComposing` immediately when `AutoEnglishMode::Auto` is active, the typed
     /// ASCII sequence has at least 3 letters, Japanese romaji conversion has already broken (an
-    /// ASCII letter leaked into `reading`), and the word list recognizes the prefix.
+    /// ASCII letter leaked into `reading`), and either:
+    /// - the word list recognizes the current sequence as an English prefix (`cmake`, `rust`), or
+    /// - the preceding sequence (`len - 1 >= 3`) is an exact English word whose trailing consonant
+    ///   just leaked when the user started typing Japanese after it (`gitn` → `gitno`, `linuxn` →
+    ///   `linuxno`).
     fn maybe_auto_switch_latin(&mut self, converter: &dyn Converter) -> Option<UiUpdate> {
         if self.auto_english != AutoEnglishMode::Auto {
             return None;
@@ -731,12 +801,18 @@ impl Session {
         if !has_romaji_break(&self.reading) {
             return None;
         }
-        if !converter.has_english_prefix(&self.raw_romaji) {
+        let matches_prefix = converter.has_english_prefix(&self.raw_romaji);
+        let matches_preceding_word = self.raw_romaji.len() >= 4
+            && converter
+                .english_word(&self.raw_romaji[..self.raw_romaji.len() - 1])
+                .is_some();
+        if !matches_prefix && !matches_preceding_word {
             return None;
         }
         let latin = std::mem::take(&mut self.raw_romaji);
         self.reset_state();
         self.state = SessionState::LatinComposing;
+        self.auto_latin = true;
         self.reading = latin;
         Some(self.latin_ui(true))
     }
@@ -1176,6 +1252,7 @@ impl Session {
         self.reading.clear();
         self.raw_romaji.clear();
         self.state = SessionState::Idle;
+        self.auto_latin = false;
         self.segments.clear();
         self.selected.clear();
         self.focused = 0;
@@ -1276,6 +1353,20 @@ pub fn live_delay_from_env() -> u32 {
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_LIVE_DELAY_MS)
+}
+
+/// Converts `ascii` through [`RomajiState`] and returns `Some(kana)` only when every byte was
+/// consumed cleanly into non-ASCII hiragana (no pending buffer, no leaked ASCII characters).
+fn pure_hiragana_from_romaji(ascii: &str) -> Option<String> {
+    let mut romaji = RomajiState::new();
+    let mut out = String::new();
+    for ch in ascii.chars() {
+        out.push_str(&romaji.input(ch));
+    }
+    if !romaji.is_empty() || out.is_empty() || out.bytes().any(|b| b.is_ascii()) {
+        return None;
+    }
+    Some(out)
 }
 
 /// Whether `reading` already contains an ASCII letter that could not be consumed as Japanese
