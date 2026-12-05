@@ -282,6 +282,9 @@ fn null_and_invalid_inputs_are_safe() {
     assert!(!snapshot.ok);
 }
 
+/// Unix only: the check drives `cc`/`c++` with Linux library names, which `windows-latest` MSVC
+/// runners do not provide. The FFI round-trip and null-safety tests still run everywhere.
+#[cfg(unix)]
 #[test]
 fn generated_header_compiles_as_c_and_cpp() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

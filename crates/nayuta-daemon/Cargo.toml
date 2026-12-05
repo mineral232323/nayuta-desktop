@@ -27,6 +27,10 @@ toml.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 nayuta-client = { path = "../nayuta-client" }
 tempfile.workspace = true

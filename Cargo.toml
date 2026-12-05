@@ -9,6 +9,7 @@ members = [
     "crates/nayuta-client",
     "crates/nayuta-client-ffi",
     "frontends/ibus",
+    "frontends/windows",
 ]
 exclude = [
     "apps/nayuta-settings",

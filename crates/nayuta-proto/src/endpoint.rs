@@ -110,6 +110,12 @@ pub fn endpoint_parent_dir(endpoint: &str) -> Option<std::path::PathBuf> {
     std::path::Path::new(endpoint).parent().map(|p| p.to_path_buf())
 }
 
+/// Named pipes on Windows do not have a filesystem parent directory.
+#[cfg(not(unix))]
+pub fn endpoint_parent_dir(_endpoint: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
