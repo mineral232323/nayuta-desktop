@@ -525,7 +525,20 @@ pub fn resolve_daemon_bin(config: &ClientConfig) -> PathBuf {
             }
         }
     }
-    PathBuf::from(DAEMON_BIN_NAME)
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                let candidate = PathBuf::from(base)
+                    .join("Nayuta")
+                    .join(format!("{DAEMON_BIN_NAME}.exe"));
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from(format!("{DAEMON_BIN_NAME}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn spawn_daemon(config: &ClientConfig) -> io::Result<()> {
@@ -542,6 +555,14 @@ fn spawn_daemon(config: &ClientConfig) -> io::Result<()> {
         // Detach from the frontend's process group so terminal signals do not kill the daemon.
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW | DETACHED_PROCESS so auto-spawn never flashes a console window.
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
     command.spawn().map(|_| ())
 }

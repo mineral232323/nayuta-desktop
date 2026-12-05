@@ -125,7 +125,7 @@ pub fn default_config_path() -> PathBuf {
                 return PathBuf::from(appdata).join("nayuta").join("config.toml");
             }
         }
-        return PathBuf::from("nayuta-config.toml");
+        PathBuf::from("nayuta-config.toml")
     }
 
     #[cfg(target_os = "macos")]
@@ -139,7 +139,7 @@ pub fn default_config_path() -> PathBuf {
                     .join("config.toml");
             }
         }
-        return PathBuf::from("nayuta-config.toml");
+        PathBuf::from("nayuta-config.toml")
     }
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]

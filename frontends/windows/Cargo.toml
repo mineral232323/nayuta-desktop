@@ -1,0 +1,33 @@
+[package]
+name = "nayuta-tsf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows Text Services Framework (TSF) COM DLL frontend for Nayuta IME"
+
+[lib]
+name = "nayuta_tsf"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nayuta-client = { path = "../../crates/nayuta-client" }
+nayuta-proto = { path = "../../crates/nayuta-proto" }
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_TextServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.61"

@@ -11,7 +11,9 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -22,9 +24,11 @@ use interprocess::local_socket::{
     ListenerOptions, Stream as LocalSocketStream,
 };
 use nayuta_engine::{Converter, EngineConfig, NayutaEngine};
+#[cfg(unix)]
+use nayuta_proto::endpoint_parent_dir;
 use nayuta_proto::{
-    default_config_path, default_endpoint, endpoint_parent_dir, read_frame, to_name, write_frame,
-    EngineStatus, NayutaConfig, Request, Response, SessionId, PROTOCOL_VERSION,
+    default_config_path, default_endpoint, read_frame, to_name, write_frame, EngineStatus,
+    NayutaConfig, Request, Response, SessionId, PROTOCOL_VERSION,
 };
 use nayuta_session::{
     auto_english_from_env, live_delay_from_env, AutoEnglishMode, NullConverter, Session,
@@ -32,6 +36,7 @@ use nayuta_session::{
 
 pub mod config_store;
 mod signals;
+pub mod windows_acl;
 
 pub use config_store::{load_config_file, save_config_file};
 pub use signals::{install_signal_handlers, reset_signal_flag, stop_requested};
@@ -528,10 +533,25 @@ impl DaemonServer {
             endpoint: config.socket.clone(),
             source,
         })?;
-        let listener = ListenerOptions::new()
+        // The binding is reassigned only by the Windows AppContainer ACL below.
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut listener_opts = ListenerOptions::new()
             .name(name)
             .nonblocking(ListenerNonblockingMode::Accept)
-            .reclaim_name(true)
+            .reclaim_name(true);
+        #[cfg(windows)]
+        {
+            use interprocess::os::windows::local_socket::ListenerOptionsExt;
+            match windows_acl::appcontainer_security_descriptor() {
+                Ok(sd) => {
+                    listener_opts = listener_opts.security_descriptor(sd);
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "could not construct AppContainer ACL; using default pipe ACL");
+                }
+            }
+        }
+        let listener = listener_opts
             .create_sync()
             .map_err(|source| DaemonError::Socket {
                 endpoint: config.socket.clone(),
@@ -826,6 +846,9 @@ fn tighten_socket_permissions(endpoint: &str) {
 
     let _ = std::fs::set_permissions(endpoint, std::fs::Permissions::from_mode(0o600));
 }
+
+#[cfg(not(unix))]
+fn tighten_socket_permissions(_endpoint: &str) {}
 
 #[cfg(unix)]
 fn remove_socket_file(endpoint: &str) {

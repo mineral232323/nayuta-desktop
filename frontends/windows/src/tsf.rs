@@ -1,0 +1,757 @@
+//! The Nayuta text service: the TSF object Windows instantiates for every activated application.
+//!
+//! `NayutaTextService` implements the TIP entry points (`ITfTextInputProcessorEx`), the two TSF
+//! sinks that drive typing (`ITfThreadMgrEventSink`, `ITfKeyEventSink`), the composition sink and
+//! the display attribute provider.
+//!
+//! Everything runs on the host's STA thread and all daemon traffic goes through [`TsfClient`], so a
+//! missing or crashed `nayuta-daemon.exe` degrades to plain typing instead of broken typing. State
+//! is behind a `RefCell` reached only through `try_borrow_mut`, because TSF re-enters the service
+//! from inside edit sessions (`OnCompositionTerminated` during `EndComposition`); a re-entrant call
+//! must skip rather than panic.
+
+// COM vtable methods are safe Rust functions receiving raw pointers from the TSF runtime.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::{Rc, Weak};
+
+use nayuta_proto::{Modifiers, UiUpdate};
+use windows::core::{
+    implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, BOOL, GUID,
+};
+use windows::Win32::Foundation::{
+    CLASS_E_NOAGGREGATION, E_INVALIDARG, E_POINTER, FALSE, LPARAM, POINT, RECT, TRUE, WPARAM,
+};
+use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardState, MapVirtualKeyW, ToUnicodeEx, MAPVK_VK_TO_VSC, VK_CONTROL,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::TextServices::{
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr,
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
+    ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
+    ITfDocumentMgr, ITfEditSession, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
+    ITfSource, ITfTextInputProcessor, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
+    ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+use crate::candidate_window::CandidateWindow;
+use crate::client::TsfClient;
+use crate::display_attr;
+use crate::edit_session::{take_slot, DisplayAtoms, ReadContextSession, RenderEditSession};
+use crate::guids::{
+    GUID_DISPLAY_ATTR_AMBIGUOUS, GUID_DISPLAY_ATTR_INPUT, GUID_DISPLAY_ATTR_SELECTED,
+};
+use crate::keys;
+use crate::timer::LiveTimer;
+
+/// Mutable state of one activated text service instance.
+struct ServiceState {
+    thread_mgr: Option<ITfThreadMgr>,
+    keystroke_mgr: Option<ITfKeystrokeMgr>,
+    thread_event_source: Option<(ITfSource, u32)>,
+    /// `ITfClientId` handed out by TSF in `Activate`.
+    client_id: u32,
+    /// Keyboard open/close compartment state (Japanese input ON/OFF).
+    open: bool,
+    client: TsfClient,
+    atoms: DisplayAtoms,
+    composition: Option<ITfComposition>,
+    /// Context the composition lives in, reused when a request arrives without one.
+    context: Option<ITfContext>,
+    /// Last known screen caret, used to anchor the candidate window.
+    caret: Option<RECT>,
+    window: Option<CandidateWindow>,
+    timer: Option<LiveTimer>,
+    /// This object as `ITfKeyEventSink`, needed to advise the keystroke manager.
+    key_sink: Option<ITfKeyEventSink>,
+    /// This object as `ITfCompositionSink`, passed to `StartComposition`.
+    composition_sink: Option<ITfCompositionSink>,
+}
+
+impl ServiceState {
+    fn new() -> Self {
+        ServiceState {
+            thread_mgr: None,
+            keystroke_mgr: None,
+            thread_event_source: None,
+            client_id: 0,
+            open: true,
+            client: TsfClient::for_module(),
+            atoms: DisplayAtoms::default(),
+            composition: None,
+            context: None,
+            caret: None,
+            window: None,
+            timer: None,
+            key_sink: None,
+            composition_sink: None,
+        }
+    }
+}
+
+/// Interfaces of this object needed to advise sinks and start compositions.
+struct Sinks {
+    key: ITfKeyEventSink,
+    thread: ITfThreadMgrEventSink,
+    composition: ITfCompositionSink,
+}
+
+/// The Nayuta TSF text service.
+#[implement(
+    ITfTextInputProcessorEx,
+    ITfTextInputProcessor,
+    ITfThreadMgrEventSink,
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider
+)]
+pub struct NayutaTextService {
+    state: Rc<RefCell<ServiceState>>,
+}
+
+impl fmt::Debug for NayutaTextService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NayutaTextService").finish_non_exhaustive()
+    }
+}
+
+impl Default for NayutaTextService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NayutaTextService {
+    /// Idle service; `Activate` wires it to the thread manager.
+    ///
+    /// Every instance pins the DLL for as long as it lives, exactly like [`ClassFactory`]; `Drop`
+    /// releases that reference, so construction and destruction stay symmetric.
+    pub fn new() -> Self {
+        crate::add_ref();
+        NayutaTextService {
+            state: Rc::new(RefCell::new(ServiceState::new())),
+        }
+    }
+
+    fn activate(&self, thread_mgr: &ITfThreadMgr, tid: u32, sinks: Sinks) -> Result<()> {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return Ok(());
+        };
+        state.thread_mgr = Some(thread_mgr.clone());
+        state.client_id = tid;
+        state.key_sink = Some(sinks.key.clone());
+        state.composition_sink = Some(sinks.composition);
+
+        if let Ok(source) = thread_mgr.cast::<ITfSource>() {
+            let sink: IUnknown = sinks.thread.cast()?;
+            if let Ok(cookie) =
+                unsafe { source.AdviseSink(&<ITfThreadMgrEventSink as Interface>::IID, &sink) }
+            {
+                state.thread_event_source = Some((source, cookie));
+            }
+        }
+        if let Ok(keystroke_mgr) = thread_mgr.cast::<ITfKeystrokeMgr>() {
+            if unsafe { keystroke_mgr.AdviseKeyEventSink(tid, &sinks.key, true) }.is_ok() {
+                state.keystroke_mgr = Some(keystroke_mgr);
+            }
+        }
+
+        state.atoms = resolve_display_atoms().unwrap_or_default();
+        let open = read_open(thread_mgr).unwrap_or(true);
+        write_open(&mut state, open);
+
+        state.window = CandidateWindow::new();
+        let weak = Rc::downgrade(&self.state);
+        state.timer = LiveTimer::new(Rc::new(move || live_timer_fired(&weak)));
+        tracing::info!(client_id = tid, open, "nayuta text service activated");
+        Ok(())
+    }
+
+    fn deactivate(&self) -> Result<()> {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return Ok(());
+        };
+        state.composition = None;
+        if let Some(timer) = &mut state.timer {
+            timer.destroy();
+        }
+        state.timer = None;
+        if let Some(window) = &mut state.window {
+            window.destroy();
+        }
+        state.window = None;
+        if let Some((source, cookie)) = state.thread_event_source.take() {
+            let _ = unsafe { source.UnadviseSink(cookie) };
+        }
+        if let Some(keystroke_mgr) = state.keystroke_mgr.take() {
+            let _ = unsafe { keystroke_mgr.UnadviseKeyEventSink(state.client_id) };
+        }
+        state.client.shutdown();
+        // Break the reference cycles this object holds on itself.
+        state.key_sink = None;
+        state.composition_sink = None;
+        state.thread_mgr = None;
+        state.context = None;
+        state.caret = None;
+        tracing::info!("nayuta text service deactivated");
+        Ok(())
+    }
+}
+
+impl Drop for NayutaTextService {
+    fn drop(&mut self) {
+        crate::release_ref();
+    }
+}
+
+impl ITfTextInputProcessor_Impl for NayutaTextService_Impl {
+    fn Activate(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32) -> Result<()> {
+        activate_self(self, ptim, tid)
+    }
+
+    fn Deactivate(&self) -> Result<()> {
+        self.deactivate()
+    }
+}
+
+impl ITfTextInputProcessorEx_Impl for NayutaTextService_Impl {
+    fn ActivateEx(&self, ptim: Ref<'_, ITfThreadMgr>, tid: u32, _dwflags: u32) -> Result<()> {
+        activate_self(self, ptim, tid)
+    }
+}
+
+/// TSF calls `Activate`/`ActivateEx` on the COM object; the service needs its own interfaces so it
+/// can advise the keystroke manager and act as a composition sink.
+fn activate_self(
+    service: &NayutaTextService_Impl,
+    ptim: Ref<'_, ITfThreadMgr>,
+    tid: u32,
+) -> Result<()> {
+    let Some(thread_mgr) = ptim.cloned() else {
+        return Ok(());
+    };
+    let object = service.to_object();
+    let sinks = Sinks {
+        key: object.to_interface(),
+        thread: object.to_interface(),
+        composition: object.to_interface(),
+    };
+    service.activate(&thread_mgr, tid, sinks)
+}
+
+impl ITfThreadMgrEventSink_Impl for NayutaTextService_Impl {
+    fn OnInitDocumentMgr(&self, _pdim: Ref<'_, ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnUninitDocumentMgr(&self, _pdim: Ref<'_, ITfDocumentMgr>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnSetFocus(
+        &self,
+        pdimfocus: Ref<'_, ITfDocumentMgr>,
+        pdimprevfocus: Ref<'_, ITfDocumentMgr>,
+    ) -> Result<()> {
+        // Focus moved away from a document (or the thread lost focus): commit/abandon the
+        // composition and stop the live timer.
+        if pdimfocus.is_null() || !pdimprevfocus.is_null() {
+            focus_out(&self.state);
+        }
+        Ok(())
+    }
+
+    fn OnPushContext(&self, _pic: Ref<'_, ITfContext>) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPopContext(&self, _pic: Ref<'_, ITfContext>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
+    fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
+        if !fforeground.as_bool() {
+            focus_out(&self.state);
+        }
+        Ok(())
+    }
+
+    fn OnTestKeyDown(
+        &self,
+        _pic: Ref<'_, ITfContext>,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
+        let Ok(state) = self.state.try_borrow() else {
+            return Ok(FALSE);
+        };
+        let vk = virtual_key(wparam);
+        let modifiers = current_modifiers();
+        let translated = translated_char(vk);
+        Ok(BOOL::from(keys::should_eat_key(
+            vk,
+            translated,
+            modifiers,
+            state.open,
+            state.composition.is_some(),
+        )))
+    }
+
+    fn OnTestKeyUp(
+        &self,
+        _pic: Ref<'_, ITfContext>,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Result<BOOL> {
+        Ok(FALSE)
+    }
+
+    fn OnKeyDown(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        let context = match pic.cloned() {
+            Some(context) => context,
+            None => match self.state.try_borrow() {
+                Ok(state) => match state.context.clone() {
+                    Some(context) => context,
+                    None => return Ok(FALSE),
+                },
+                Err(_) => return Ok(FALSE),
+            },
+        };
+        let (open, composing) = match self.state.try_borrow() {
+            Ok(state) => (state.open, state.composition.is_some()),
+            Err(_) => return Ok(FALSE),
+        };
+
+        let vk = virtual_key(wparam);
+        let modifiers = current_modifiers();
+        if keys::is_ime_toggle_key(vk, modifiers) {
+            toggle_open(&self.state, &context);
+            return Ok(TRUE);
+        }
+
+        let translated = translated_char(vk);
+        if !keys::should_eat_key(vk, translated, modifiers, open, composing) {
+            return Ok(FALSE);
+        }
+        let Some(key) = keys::translate_vk(vk, translated, modifiers) else {
+            return Ok(FALSE);
+        };
+
+        let surrounding = read_surrounding(&self.state, &context);
+        let update = match self.state.try_borrow_mut() {
+            Ok(mut state) => {
+                state.context = Some(context.clone());
+                state.client.process_key(&key, surrounding.as_deref())
+            }
+            Err(_) => return Ok(FALSE),
+        };
+        let Some(update) = update else {
+            // The daemon is unavailable: forward the key so typing still works.
+            return Ok(FALSE);
+        };
+
+        let handled = update.handled;
+        let needs_render = update.commit_text.is_some()
+            || !update.preedit.is_empty()
+            || update.candidates.is_some()
+            || update.aux_text.is_some();
+        if handled || needs_render {
+            apply_update(&self.state, &context, update);
+        }
+        Ok(BOOL::from(handled))
+    }
+
+    fn OnKeyUp(&self, _pic: Ref<'_, ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        Ok(FALSE)
+    }
+
+    fn OnPreservedKey(&self, _pic: Ref<'_, ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
+        Ok(FALSE)
+    }
+}
+
+impl ITfCompositionSink_Impl for NayutaTextService_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        _pcomposition: Ref<'_, ITfComposition>,
+    ) -> Result<()> {
+        // Called synchronously from inside our own `EndComposition`: in that case the caller already
+        // updates the composition handle, so skipping the re-entrant borrow is correct.
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.composition = None;
+            if let Some(timer) = &mut state.timer {
+                timer.disarm();
+            }
+            if let Some(window) = &mut state.window {
+                window.hide();
+            }
+            let _ = state.client.reset();
+        }
+        Ok(())
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for NayutaTextService_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
+        Ok(display_attr::enumerator())
+    }
+
+    fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
+        if guid.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        let guid = unsafe { *guid };
+        let style = display_attr::Style::from_guid(&guid)
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let info: ITfDisplayAttributeInfo = display_attr::DisplayAttributeInfo::new(style).into();
+        Ok(info)
+    }
+}
+
+/// `IClassFactory` that vends [`NayutaTextService`] instances to TSF.
+#[derive(Debug)]
+#[implement(IClassFactory)]
+pub struct ClassFactory;
+
+impl ClassFactory {
+    /// Factory instance; keeps the DLL loaded until COM releases it.
+    pub fn new() -> Self {
+        crate::add_ref();
+        ClassFactory
+    }
+}
+
+impl Drop for ClassFactory {
+    fn drop(&mut self) {
+        crate::release_ref();
+    }
+}
+
+impl Default for ClassFactory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IClassFactory_Impl for ClassFactory_Impl {
+    fn CreateInstance(
+        &self,
+        punkouter: Ref<'_, IUnknown>,
+        riid: *const GUID,
+        ppvobject: *mut *mut core::ffi::c_void,
+    ) -> Result<()> {
+        if !punkouter.is_null() {
+            return Err(Error::from_hresult(CLASS_E_NOAGGREGATION));
+        }
+        if riid.is_null() || ppvobject.is_null() {
+            return Err(Error::from_hresult(E_POINTER));
+        }
+        unsafe { *ppvobject = std::ptr::null_mut() };
+        // The service counts itself in `new` and `Drop` counts it out, so a failed `QueryInterface`
+        // needs no manual fixup: dropping `unknown` here is the single release.
+        let unknown: IUnknown = ComObject::new(NayutaTextService::new()).into_interface();
+        let result = unsafe { unknown.query(riid, ppvobject) };
+        if result.is_err() {
+            return Err(Error::from_hresult(result));
+        }
+        Ok(())
+    }
+
+    fn LockServer(&self, flock: BOOL) -> Result<()> {
+        if flock.as_bool() {
+            crate::add_ref();
+        } else {
+            crate::release_ref();
+        }
+        Ok(())
+    }
+}
+
+fn virtual_key(wparam: WPARAM) -> u16 {
+    (wparam.0 & 0xFFFF) as u16
+}
+
+fn current_modifiers() -> Modifiers {
+    let down = |vk: u16| unsafe { GetKeyState(i32::from(vk)) } < 0;
+    Modifiers {
+        shift: down(VK_SHIFT.0),
+        ctrl: down(VK_CONTROL.0),
+        alt: down(VK_MENU.0),
+        super_key: down(VK_LWIN.0) || down(VK_RWIN.0),
+    }
+}
+
+/// UTF-16 character produced by `vk` with the current layout, or `None` for non-printing keys.
+///
+/// `ToUnicodeEx` keeps dead-key state inside the keyboard layout, so a dead key is translated twice
+/// to consume the pending state immediately; otherwise the next real key press would be swallowed.
+fn translated_char(vk: u16) -> Option<char> {
+    let mut key_state = [0u8; 256];
+    if unsafe { GetKeyboardState(&mut key_state) }.is_err() {
+        return None;
+    }
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) };
+    let mut buffer = [0u16; 8];
+    let count = unsafe { ToUnicodeEx(u32::from(vk), scan, &key_state, &mut buffer, 0, None) };
+    if count < 0 {
+        // Dead key: flush the pending accent so the next key translates normally.
+        unsafe { ToUnicodeEx(u32::from(vk), scan, &key_state, &mut buffer, 0, None) };
+        return None;
+    }
+    if count == 0 {
+        return None;
+    }
+    char::from_u32(u32::from(buffer[0]))
+}
+
+/// Reads the text before the composition (or before the caret) for context-aware conversion.
+fn read_surrounding(state: &Rc<RefCell<ServiceState>>, context: &ITfContext) -> Option<String> {
+    let (composition_range, tid) = match state.try_borrow() {
+        Ok(state) => (
+            state
+                .composition
+                .as_ref()
+                .and_then(|composition| unsafe { composition.GetRange() }.ok()),
+            state.client_id,
+        ),
+        Err(_) => return None,
+    };
+    let (session, out) = ReadContextSession::new(context, composition_range.as_ref());
+    let session: ITfEditSession = session.into();
+    let requested = unsafe { context.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READ) };
+    match requested {
+        Ok(hr) if hr.is_ok() => take_slot(&out),
+        _ => None,
+    }
+}
+
+/// Renders one daemon update and refreshes the candidate window, caret and live timer.
+fn apply_update(state: &Rc<RefCell<ServiceState>>, context: &ITfContext, update: UiUpdate) {
+    let (tid, atoms, composition, sink) = match state.try_borrow() {
+        Ok(state) => (
+            state.client_id,
+            state.atoms,
+            state.composition.clone(),
+            state.composition_sink.clone(),
+        ),
+        Err(_) => return,
+    };
+
+    let (session, composition_out, caret_out) = RenderEditSession::new(
+        context,
+        sink.as_ref(),
+        composition.as_ref(),
+        update.clone(),
+        atoms,
+    );
+    let session: ITfEditSession = session.into();
+    match unsafe { context.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READWRITE) } {
+        Ok(hr) if hr.is_ok() => {}
+        Ok(hr) => tracing::debug!(?hr, "TSF rejected the render edit session"),
+        Err(error) => tracing::debug!(%error, "RequestEditSession failed"),
+    }
+
+    let weak = Rc::downgrade(state);
+    let Ok(mut state) = state.try_borrow_mut() else {
+        return;
+    };
+    state.composition = take_slot(&composition_out);
+    if let Some(rect) = take_slot(&caret_out) {
+        state.caret = Some(rect);
+    }
+    if state.caret.is_none()
+        && update
+            .candidates
+            .as_ref()
+            .is_some_and(|list| !list.items.is_empty())
+    {
+        // TSF sometimes cannot measure the preedit at all; anchoring at the mouse cursor keeps the
+        // candidate window visible instead of silently failing to show it.
+        state.caret = cursor_rect();
+    }
+    state.context = Some(context.clone());
+
+    if let Some(timer) = &mut state.timer {
+        match update.live_convert_after_ms {
+            Some(after_ms) => timer.arm(after_ms),
+            None => timer.disarm(),
+        }
+    }
+
+    let caret = state.caret;
+    match (&update.candidates, caret) {
+        (Some(list), Some(caret)) if !list.items.is_empty() => {
+            if let Some(window) = &mut state.window {
+                let on_select: Rc<dyn Fn(usize)> = Rc::new(move |index: usize| {
+                    if let Some(state) = weak.upgrade() {
+                        select_candidate(&state, index);
+                    }
+                });
+                window.show(list, update.aux_text.as_deref(), caret, on_select);
+            }
+        }
+        _ => {
+            if let Some(window) = &mut state.window {
+                window.hide();
+            }
+        }
+    }
+}
+
+/// A 1x20 `RECT` at the mouse cursor, used when TSF cannot report the preedit position.
+fn cursor_rect() -> Option<RECT> {
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return None;
+    }
+    Some(RECT {
+        left: point.x,
+        top: point.y,
+        right: point.x + 1,
+        bottom: point.y + 20,
+    })
+}
+
+fn select_candidate(state: &Rc<RefCell<ServiceState>>, index: usize) {
+    let context = match state.try_borrow() {
+        Ok(state) => match state.context.clone() {
+            Some(context) => context,
+            None => return,
+        },
+        Err(_) => return,
+    };
+    let surrounding = read_surrounding(state, &context);
+    let update = match state.try_borrow_mut() {
+        Ok(mut state) => state.client.select_candidate(index, surrounding.as_deref()),
+        Err(_) => return,
+    };
+    if let Some(update) = update {
+        apply_update(state, &context, update);
+    }
+}
+
+fn live_timer_fired(weak: &Weak<RefCell<ServiceState>>) {
+    let Some(state) = weak.upgrade() else {
+        return;
+    };
+    let context = match state.try_borrow() {
+        Ok(state) => state.context.clone(),
+        Err(_) => return,
+    };
+    let Some(context) = context else {
+        return;
+    };
+    let surrounding = read_surrounding(&state, &context);
+    let update = match state.try_borrow_mut() {
+        Ok(mut state) => state.client.trigger_live_convert(surrounding.as_deref()),
+        Err(_) => return,
+    };
+    if let Some(update) = update {
+        apply_update(&state, &context, update);
+    }
+}
+
+/// Ends the composition, hides the candidate window and clears the daemon session on focus loss.
+fn focus_out(state: &Rc<RefCell<ServiceState>>) {
+    let (composing, context) = match state.try_borrow() {
+        Ok(state) => (state.composition.is_some(), state.context.clone()),
+        Err(_) => return,
+    };
+    if let (true, Some(context)) = (composing, context) {
+        // Ending the composition inside the document is what removes the underline; dropping the
+        // `ITfComposition` alone would leave the host showing a stuck preedit.
+        let update = match state.try_borrow_mut() {
+            Ok(mut state) => state.client.focus_out(),
+            Err(_) => None,
+        };
+        apply_update(state, &context, update.unwrap_or_else(UiUpdate::passthrough));
+    }
+    let Ok(mut state) = state.try_borrow_mut() else {
+        return;
+    };
+    if let Some(timer) = &mut state.timer {
+        timer.disarm();
+    }
+    if let Some(window) = &mut state.window {
+        window.hide();
+    }
+    state.composition = None;
+    state.context = None;
+    state.caret = None;
+}
+
+/// Toggles Japanese input ON/OFF, clearing the composition and the daemon session first.
+fn toggle_open(state: &Rc<RefCell<ServiceState>>, context: &ITfContext) {
+    let Ok(open) = state.try_borrow().map(|state| state.open) else {
+        return;
+    };
+    // An empty preedit ends the composition and hides the candidate window.
+    apply_update(state, context, UiUpdate::passthrough());
+    let Ok(mut state) = state.try_borrow_mut() else {
+        return;
+    };
+    state.composition = None;
+    let _ = state.client.reset();
+    write_open(&mut state, !open);
+    tracing::debug!(open = !open, "IME toggled");
+}
+
+/// Writes `open` into the service state and the TSF keyboard open/close compartment.
+fn write_open(state: &mut ServiceState, open: bool) {
+    state.open = open;
+    let Some(thread_mgr) = &state.thread_mgr else {
+        return;
+    };
+    let Ok(compartments) = thread_mgr.cast::<ITfCompartmentMgr>() else {
+        return;
+    };
+    let Ok(compartment) =
+        (unsafe { compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) })
+    else {
+        return;
+    };
+    let value = VARIANT::from(i32::from(open));
+    let _ = unsafe { compartment.SetValue(state.client_id, &value) };
+}
+
+/// Reads the keyboard open/close compartment.
+fn read_open(thread_mgr: &ITfThreadMgr) -> Option<bool> {
+    let compartments = thread_mgr.cast::<ITfCompartmentMgr>().ok()?;
+    let compartment =
+        unsafe { compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }.ok()?;
+    let value = unsafe { compartment.GetValue() }.ok()?;
+    let open = i32::try_from(&value).ok()?;
+    Some(open != 0)
+}
+
+/// Registers the three display attribute GUIDs and returns their `TfGuidAtom`s.
+fn resolve_display_atoms() -> Option<DisplayAtoms> {
+    let manager: ITfCategoryMgr = unsafe {
+        windows::Win32::System::Com::CoCreateInstance(
+            &CLSID_TF_CategoryMgr,
+            None::<&IUnknown>,
+            windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+        )
+    }
+    .ok()?;
+    let input = unsafe { manager.RegisterGUID(&GUID_DISPLAY_ATTR_INPUT.to_windows()) }.ok()?;
+    let selected =
+        unsafe { manager.RegisterGUID(&GUID_DISPLAY_ATTR_SELECTED.to_windows()) }.ok()?;
+    let ambiguous =
+        unsafe { manager.RegisterGUID(&GUID_DISPLAY_ATTR_AMBIGUOUS.to_windows()) }.ok()?;
+    Some(DisplayAtoms {
+        input,
+        selected,
+        ambiguous,
+    })
+}

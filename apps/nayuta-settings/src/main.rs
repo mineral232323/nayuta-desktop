@@ -274,6 +274,8 @@ fn main() {
                     });
                 }
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = app;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
