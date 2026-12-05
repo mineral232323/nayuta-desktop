@@ -172,7 +172,11 @@ fn compose_live_convert_and_commit_through_the_engine_handler() {
 fn a_missing_daemon_passes_every_key_through() {
     let dir = tempfile::tempdir().expect("temp dir");
     let missing = dir.path().join("absent.sock");
-    let backend = DaemonBackend::for_socket(Some(&missing.to_string_lossy()));
+    let config = ClientConfig {
+        auto_spawn: false,
+        ..ClientConfig::with_endpoint(missing.to_string_lossy())
+    };
+    let backend = DaemonBackend::new(config);
     let mut handler = EngineHandler::new(backend, RecordingSink::new());
 
     for keyval in *b"kyou" {

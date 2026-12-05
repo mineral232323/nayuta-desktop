@@ -241,9 +241,12 @@ impl RomajiState {
         out
     }
 
-    /// Text to display for the pending buffer (`"n"`/`"nn"` are displayed as ん).
+    /// Text to display for the pending buffer.
+    ///
+    /// A single `"n"` stays visible as `"n"` while waiting for a vowel/`y`/`n`; only `"nn"`
+    /// renders as `"ん"`.
     pub fn pending_display(&self) -> String {
-        if self.pending == "n" || self.pending == "nn" {
+        if self.pending == "nn" {
             return "ん".to_string();
         }
         self.pending.clone()
@@ -267,12 +270,12 @@ impl RomajiState {
 
     /// Deletes one visible unit of the pending buffer.
     ///
-    /// `"n"` / `"nn"` are displayed as ん and therefore disappear in one press.
+    /// `"nn"` is displayed as `"ん"` (one visible unit) and therefore disappears in one press.
     pub fn backspace(&mut self) -> bool {
         if self.pending.is_empty() {
             return false;
         }
-        if self.pending == "n" || self.pending == "nn" {
+        if self.pending == "nn" {
             self.pending.clear();
             return true;
         }
@@ -290,9 +293,17 @@ impl RomajiState {
         self.pending.is_empty()
     }
 
-    /// Whether nothing is pending, or only an undecided `"n"` / `"nn"` that flushes to ん.
+    /// Whether explicit conversion (`Space` / `Henkan`) can flush pending romaji cleanly.
     pub fn is_ready_to_convert(&self) -> bool {
         self.pending.is_empty() || self.pending == "n" || self.pending == "nn"
+    }
+
+    /// Whether automatic live conversion should fire.
+    ///
+    /// Unlike explicit `Space` conversion, a bare `"n"` stays composing so pausing mid-syllable
+    /// (e.g. before typing `na`/`ni`) does not turn `"n"` into `"ん"`.
+    pub fn is_ready_to_live_convert(&self) -> bool {
+        self.pending.is_empty() || self.pending == "nn"
     }
 }
 
@@ -336,13 +347,16 @@ mod tests {
     fn bare_n_waits_for_the_next_character() {
         let (out, state) = type_str("n");
         assert_eq!(out, "");
-        assert_eq!(state.pending_display(), "ん");
+        assert_eq!(state.pending_display(), "n");
         assert_eq!(state.pending(), "n");
+        assert!(state.is_ready_to_convert());
+        assert!(!state.is_ready_to_live_convert());
 
         let (out, state) = type_str("nn");
         assert_eq!(out, "");
         assert_eq!(state.pending_display(), "ん");
         assert!(state.is_ready_to_convert());
+        assert!(state.is_ready_to_live_convert());
     }
 
     #[test]

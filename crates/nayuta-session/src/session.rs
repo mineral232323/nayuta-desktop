@@ -237,8 +237,8 @@ impl Session {
                 .aux("エンジン読み込み中…")
                 .live_after(None);
         }
-        if !self.romaji.is_ready_to_convert() {
-            // Incomplete romaji: wait for the next character instead of converting twice.
+        if !self.romaji.is_ready_to_live_convert() {
+            // Incomplete romaji (including a single bare "n"): wait for the next character.
             return self.composing_ui(true).live_after(None);
         }
 
@@ -876,7 +876,9 @@ impl Session {
                 style: PreeditStyle::Underline,
             }];
         }
-        if self.live_delay_ms > 0 && !self.reading.is_empty() && self.romaji.is_ready_to_convert()
+        if self.live_delay_ms > 0
+            && !self.reading.is_empty()
+            && self.romaji.is_ready_to_live_convert()
         {
             update.live_convert_after_ms = Some(self.live_delay_ms);
         }
