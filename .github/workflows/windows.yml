@@ -24,7 +24,7 @@ env:
   RUSTFLAGS: "-D warnings"
   # Upstream repository whose latest release APK carries the dictionary and model assets.
   ASSET_SOURCE_REPO: mineral232323/nayuta
-  ONNXRUNTIME_VERSION: 1.20.1
+  ONNXRUNTIME_VERSION: 1.24.4
 
 jobs:
   build:
@@ -110,17 +110,20 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:ONNXRUNTIME_VERSION
-          $zip = Join-Path $env:RUNNER_TEMP "onnxruntime-win-x64-$version.zip"
-          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$version/onnxruntime-win-x64-$version.zip"
+          $nupkg = Join-Path $env:RUNNER_TEMP "microsoft.ml.onnxruntime.$version.zip"
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$version/microsoft.ml.onnxruntime.$version.nupkg"
           Write-Host "Downloading $url"
-          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-          $extract = Join-Path $env:RUNNER_TEMP "onnxruntime-$version"
-          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
-          $dll = Get-ChildItem -Path $extract -Filter 'onnxruntime.dll' -Recurse |
-            Where-Object { $_.FullName -match '(?i)win-x64' } |
-            Select-Object -First 1
-          if (-not $dll) { throw 'onnxruntime.dll not found in the release zip' }
-          Copy-Item -LiteralPath $dll.FullName -Destination 'onnxruntime.dll' -Force
+          Invoke-WebRequest -Uri $url -OutFile $nupkg -UseBasicParsing
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($nupkg)
+          try {
+            $entry = $archive.Entries | Where-Object { $_.FullName -eq 'runtimes/win-x64/native/onnxruntime.dll' } | Select-Object -First 1
+            if (-not $entry) { throw 'runtimes/win-x64/native/onnxruntime.dll not found in NuGet package' }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path (Get-Location) 'onnxruntime.dll'), $true)
+          }
+          finally {
+            $archive.Dispose()
+          }
           Get-Item -LiteralPath 'onnxruntime.dll' | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Fetch dictionary and model assets from the upstream APK
