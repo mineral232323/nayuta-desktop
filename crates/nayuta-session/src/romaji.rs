@@ -183,22 +183,12 @@ impl RomajiState {
                 continue;
             }
 
-            // 2. "n" handling
+            // 2. "n" handling (standard Japanese IME: "nn" immediately emits ん and consumes both)
             if self.pending.starts_with('n') && self.pending.len() >= 2 {
                 let next = self.pending.as_bytes()[1] as char;
                 if next == 'n' {
-                    // "nn" followed by a vowel or `y`: only the first n becomes ん, the rest
-                    // starts the next syllable (konnichiha -> こんにちは).
-                    if self.pending.len() < 3 {
-                        break;
-                    }
-                    let after = self.pending.as_bytes()[2] as char;
                     out.push('ん');
-                    if is_vowel(after) || after == 'y' {
-                        self.pending.drain(..1);
-                    } else {
-                        self.pending.drain(..2);
-                    }
+                    self.pending.drain(..2);
                     continue;
                 }
                 if !is_vowel(next) && next != 'y' {
@@ -363,7 +353,7 @@ mod tests {
     #[test]
     fn basic_syllables() {
         assert_eq!(converted("ka"), "か");
-        assert_eq!(converted("konnichiha"), "こんにちは");
+        assert_eq!(converted("konnnichiha"), "こんにちは");
         assert_eq!(converted("nihongo"), "にほんご");
         assert_eq!(converted("kitte"), "きって");
         assert_eq!(converted("gakkou"), "がっこう");
@@ -387,20 +377,22 @@ mod tests {
         assert!(!state.is_ready_to_live_convert());
 
         let (out, state) = type_str("nn");
-        assert_eq!(out, "");
-        assert_eq!(state.pending_display(), "ん");
+        assert_eq!(out, "ん");
+        assert!(state.is_empty());
         assert!(state.is_ready_to_convert());
         assert!(state.is_ready_to_live_convert());
     }
 
     #[test]
-    fn nn_followed_by_a_vowel_keeps_one_n_for_the_syllable() {
-        // konnichiha = ko + n + ni + chi + ha
-        assert_eq!(converted("konnichiha"), "こんにちは");
-        // nna -> んな
-        assert_eq!(converted("nna"), "んな");
-        // nnya -> んにゃ
-        assert_eq!(converted("nnya"), "んにゃ");
+    fn nn_immediately_emits_moraic_n_before_vowels_and_y() {
+        // Standard Japanese IME rule: "nn" consumes both n's so ん + vowel/y works naturally.
+        assert_eq!(converted("isshuukannijou"), "いっしゅうかんいじょう");
+        assert_eq!(converted("gennin"), "げんいん");
+        assert_eq!(converted("tanni"), "たんい");
+        assert_eq!(converted("honnyaku"), "ほんやく");
+        assert_eq!(converted("nna"), "んあ");
+        assert_eq!(converted("nnya"), "んや");
+        assert_eq!(converted("konnnichiha"), "こんにちは");
     }
 
     #[test]
@@ -471,10 +463,8 @@ mod tests {
         assert!(state.is_empty());
 
         let mut state = RomajiState::new();
-        state.input('n');
-        state.input('n');
-        assert_eq!(state.pending(), "nn");
-        assert!(state.backspace());
+        assert_eq!(state.input('n'), "");
+        assert_eq!(state.input('n'), "ん");
         assert!(state.is_empty());
 
         let mut state = RomajiState::new();
@@ -496,11 +486,6 @@ mod tests {
         assert_eq!(state.flush(), "ん");
         assert!(state.is_empty());
         assert_eq!(state.flush(), "");
-
-        let mut state = RomajiState::new();
-        state.input('n');
-        state.input('n');
-        assert_eq!(state.flush(), "ん");
     }
 
     #[test]

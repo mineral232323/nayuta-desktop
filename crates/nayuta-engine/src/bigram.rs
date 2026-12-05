@@ -129,10 +129,20 @@ impl BigramLM {
     }
 
     /// Connection cost (1/100 nat) of `prev → cur`, or `None` when unobserved.
+    ///
+    /// When a compound numeral+counter surface such as `"一週間"` or `"一ヶ月"` is not itself in
+    /// the bigram vocabulary, backs off to its counter suffix (`"週間"`, `"ヶ月"`) so compounds
+    /// keep the same connection strength to following words (`"以上"`, `"前"`, `"後"`).
     pub fn cost(&self, prev: Option<&str>, cur: &str) -> Option<i32> {
         let prev = prev?;
-        let p = *self.word_ids.get(prev)? as usize;
         let c = *self.word_ids.get(cur)?;
+        let p = match self.word_ids.get(prev) {
+            Some(id) => *id as usize,
+            None => {
+                let suffix = numeral_counter_suffix(prev)?;
+                *self.word_ids.get(suffix)? as usize
+            }
+        };
         if p + 1 > self.words {
             return None;
         }
@@ -195,6 +205,45 @@ impl BigramCost for BigramLM {
     }
 }
 
+fn is_numeral_char(c: char) -> bool {
+    c.is_ascii_digit()
+        || matches!(
+            c,
+            '０'..='９'
+                | '〇'
+                | '一'
+                | '二'
+                | '三'
+                | '四'
+                | '五'
+                | '六'
+                | '七'
+                | '八'
+                | '九'
+                | '十'
+                | '百'
+                | '千'
+                | '万'
+        )
+}
+
+/// Extracts the counter suffix after a leading numeral prefix (`"一週間"` → `Some("週間")`,
+/// `"10分"` → `Some("分")`), returning `None` if there is no leading numeral or no trailing counter.
+fn numeral_counter_suffix(word: &str) -> Option<&str> {
+    let mut split = 0usize;
+    for (idx, ch) in word.char_indices() {
+        if is_numeral_char(ch) {
+            split = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if split == 0 || split >= word.len() {
+        return None;
+    }
+    Some(&word[split..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +284,16 @@ mod tests {
         let lm = sample();
         // 京 (id 2) has an empty row: starts[2] == starts[3].
         assert_eq!(lm.cost(Some("京"), "京"), None);
+    }
+
+    #[test]
+    fn numeral_compound_backs_off_to_counter_suffix() {
+        // 0 = 週間, 1 = 以上
+        let lm = BigramLM::pack_for_test(&["週間", "以上"], &[0, 1, 1], &[1], &[416]).unwrap();
+        assert_eq!(lm.cost(Some("週間"), "以上"), Some(416));
+        assert_eq!(lm.cost(Some("一週間"), "以上"), Some(416));
+        assert_eq!(lm.cost(Some("1週間"), "以上"), Some(416));
+        assert_eq!(lm.cost(Some("未登録語"), "以上"), None);
     }
 
     #[test]
