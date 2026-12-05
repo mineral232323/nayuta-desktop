@@ -27,6 +27,10 @@ pub mod display_attr;
 #[cfg(windows)]
 pub mod edit_session;
 #[cfg(windows)]
+pub mod langbar;
+#[cfg(windows)]
+pub mod log;
+#[cfg(windows)]
 pub mod register;
 #[cfg(windows)]
 pub mod timer;
@@ -112,6 +116,9 @@ mod exports {
         ppv: *mut *mut core::ffi::c_void,
     ) -> HRESULT {
         guarded(|| {
+            // Install the file/debugger logger here rather than in `DllMain`: the loader lock is
+            // held there, and opening a file under it can deadlock the host process.
+            crate::log::init();
             if rclsid.is_null() || riid.is_null() || ppv.is_null() {
                 return E_POINTER;
             }

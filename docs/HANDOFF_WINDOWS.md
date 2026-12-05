@@ -232,12 +232,15 @@ icacls "C:\Program Files\Nayuta" | Select-String "APPLICATION PACKAGES"
 
 - **デーモン**: `NAYUTA_LOG=debug` (または `RUST_LOG`) を設定して `nayuta-daemon.exe` を
   コンソールから起動すると stderr に出力される (`crates/nayuta-daemon/src/main.rs` の `init_tracing`)。
-- **TSF DLL**: `tracing` を呼んでいるが、**DLL 側で subscriber を初期化していない**ため
-  既定ではどこにも出ません (`frontends/windows/src/*.rs` の `tracing::info!` / `debug!`)。
-  → 必要なら以下を追加して `OutputDebugStringW` に流すか、ファイル出力を入れる改修を行う:
-  - DLL 初期化時 (`DllGetClassObject` 内、初回のみ) に一度だけ subscriber をセット
-  - `DbgView` / `Sysinternals DebugView` で受ける、または `%LOCALAPPDATA%\nayuta\tsf.log` へ書く
-  - これは**修正 PR の有力候補** (実機検証の前にまずこれが欲しくなる可能性が高い)
+- **TSF DLL**: `frontends/windows/src/log.rs` の軽量 `tracing::Subscriber` が
+  `%LOCALAPPDATA%\nayuta\tsf.log` (失敗時は `%TEMP%\nayuta-tsf.log`) と `OutputDebugStringW`
+  (DebugView) の両方へ 1 行ずつ即時フラッシュで書き出します。初期化は `DllGetClassObject` で
+  一度だけ行います (`DllMain` はローダーロックのため不可)。
+  - 既定レベルは `info` (通常のタイピングで `tsf.log` が肥大化しない)。`NAYUTA_TSF_LOG=debug` で
+    キー判定の詳細まで記録します (`error|warn|info|debug|trace|off`)。
+  - `Activate` の `client_id` / `read_open()` / `AdviseSink` / `AdviseKeyEventSink` 結果、
+    `OnTestKeyDown` / `OnKeyDown` の vk・修飾キー・変換文字・open・composing・eat 判定、
+    デーモン接続先と成否、`RequestEditSession` の HRESULT が記録されます。
 
 ### 6.2 使えるツール
 
@@ -271,7 +274,7 @@ $env:ODP_PROFILE = "1"   # 不要
 
 優先度順。修正 PR を出すときは 1 トピック 1 PR を推奨。
 
-1. **TSF DLL にログ出力がない** (§6.1)。最初のデバッグで詰まる。
+1. ~~**TSF DLL にログ出力がない** (§6.1)~~ → `src/log.rs` で解消済み。
 2. **CI zip に `assets/` が入らない**。実機で `Degraded` になる / 変換が出ない、の主因。
    リリース時に assets を同梱する仕組み (`windows.yml` にダウンロードステップ追加 or
    release asset 化) を検討。

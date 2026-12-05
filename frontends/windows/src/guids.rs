@@ -78,6 +78,17 @@ pub const GUID_DISPLAY_ATTR_AMBIGUOUS: RawGuid = RawGuid {
     data4: [0x9B, 0x3C, 0x7D, 0x2E, 0x5F, 0x1A, 0x4B, 0x12],
 };
 
+/// Language-bar item instance GUID: `{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B20}`.
+///
+/// Identifies the Nayuta language-bar button independently of [`GUID_LBI_INPUTMODE`], which the
+/// button reports as its item GUID so the Windows 10/11 taskbar input indicator renders it.
+pub const GUID_NAYUTA_LANGBAR_ITEM: RawGuid = RawGuid {
+    data1: 0x8C4D_3B2A,
+    data2: 0x6E1F,
+    data3: 0x4A95,
+    data4: [0x9B, 0x3C, 0x7D, 0x2E, 0x5F, 0x1A, 0x4B, 0x20],
+};
+
 /// Japanese (Japan) Windows LANGID (`MAKELANGID(LANG_JAPANESE, SUBLANG_DEFAULT)`).
 pub const LANGID_JAPANESE: u16 = 0x0411;
 
@@ -93,6 +104,7 @@ mod tests {
             GUID_DISPLAY_ATTR_INPUT,
             GUID_DISPLAY_ATTR_SELECTED,
             GUID_DISPLAY_ATTR_AMBIGUOUS,
+            GUID_NAYUTA_LANGBAR_ITEM,
         ];
         for i in 0..all.len() {
             let formatted = all[i].to_registry_string();

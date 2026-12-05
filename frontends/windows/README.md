@@ -22,6 +22,7 @@ frontends/windows/
     ├── guids.rs          # stable COM/TSF GUIDs (never change after a release)
     ├── keys.rs           # VK → KeyEvent translation and OnTestKeyDown decision
     ├── layout.rs         # DPI-aware candidate geometry and hit-testing
+    ├── log.rs            # tracing subscriber → %LOCALAPPDATA%\nayuta\tsf.log + OutputDebugStringW
     ├── register.rs       # HKCR class, TSF profile, TIP categories
     ├── text.rs           # UTF-16 helpers, preedit flattening, context capping
     ├── timer.rs          # one-shot live-conversion timer (message-only window)
@@ -99,6 +100,30 @@ cargo clippy --target x86_64-pc-windows-msvc --workspace --exclude nayuta-ibus -
 `nayuta-tsf` keeps everything that can be tested without Windows in OS-independent modules
 (`keys`, `text`, `layout`, `guids`, `client`), so those unit tests also run on Linux and macOS CI.
 
+## Logging
+
+`nayuta_tsf.dll` installs its own `tracing` subscriber (there is no console inside the host app), so
+every diagnostic event goes to:
+
+- `%LOCALAPPDATA%\nayuta\tsf.log` (created on demand; falls back to `%TEMP%\nayuta-tsf.log`), and
+- `OutputDebugStringW`, i.e. Sysinternals DebugView.
+
+Lines are `YYYY-MM-DD HH:MM:SS.mmm [pid] LEVEL target: fields` and are flushed immediately. The
+subscriber is installed once, from `DllGetClassObject` (and idempotently from
+`NayutaTextService::activate`) — never from `DllMain`, whose loader lock must not open files.
+
+The default level is `debug`; override it in the host application's environment with
+`NAYUTA_TSF_LOG=error|warn|info|debug|trace|off`. A quick triage from a log:
+
+| Line | Meaning |
+| --- | --- |
+| `nayuta_tsf logging started` | The DLL loaded and the logger works at all. |
+| `advised ITfKeyEventSink` | TSF will call `OnKeyDown`/`OnTestKeyDown`. If missing, the TIP was activated but is not receiving keys (`AdviseKeyEventSink failed` says why). |
+| `OnTestKeyDown … eat=false` | The IME saw the key but chose to pass it through: compare `open`, `composing`, `translated`. |
+| `OnKeyDown: no daemon update` | The daemon was unreachable for that key, so raw text went to the app. |
+| `connected to nayuta-daemon` | The named-pipe connection succeeded; the daemon is not the problem. |
+| `TSF rejected the render edit session` | The daemon answered but the host refused the edit session (`TF_ES_SYNCHRONOUS` / read-only context). |
+
 ## Troubleshooting
 
 **The service does not appear in the language list.** `regsvr32` reports a failure: run it from an
@@ -120,7 +145,6 @@ files by hand, because `icacls` only runs on the install directory it manages.
 **Typing does nothing / input falls back to the plain keyboard.** The daemon is not reachable, so
 the service deliberately passes every key through. Check that `nayuta-daemon.exe` runs and that
 `nayuta-cli.exe status` answers:
-
 ```powershell
 Get-Process nayuta-daemon -ErrorAction SilentlyContinue
 & "C:\Program Files\Nayuta\nayuta-cli.exe" status

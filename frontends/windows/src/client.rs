@@ -20,6 +20,9 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// File name of the daemon binary shipped next to `nayuta_tsf.dll`.
 pub const DAEMON_BIN_FILE: &str = "nayuta-daemon.exe";
 
+/// File name of the settings application shipped next to `nayuta_tsf.dll`.
+pub const SETTINGS_BIN_FILE: &str = "nayuta-settings.exe";
+
 /// Client name reported to the daemon in `Hello`.
 const CLIENT_NAME: &str = "nayuta-tsf";
 
@@ -82,11 +85,22 @@ impl TsfClient {
         let now = Instant::now();
         if let Some(last) = self.last_attempt {
             if now.duration_since(last) < RETRY_INTERVAL {
+                tracing::trace!(
+                    endpoint = %self.config.endpoint,
+                    "daemon reconnect cooldown; skipping connection attempt"
+                );
                 return None;
             }
         }
         self.last_attempt = Some(now);
         self.attempts = self.attempts.saturating_add(1);
+        tracing::debug!(
+            endpoint = %self.config.endpoint,
+            daemon_bin = ?self.config.daemon_bin,
+            auto_spawn = self.config.auto_spawn,
+            attempt = self.attempts,
+            "connecting to nayuta-daemon"
+        );
         match NayutaClient::connect_or_spawn(self.config.clone()) {
             Ok(client) => {
                 tracing::info!(endpoint = %self.config.endpoint, "connected to nayuta-daemon");
@@ -94,7 +108,11 @@ impl TsfClient {
                 self.client.as_mut()
             }
             Err(error) => {
-                tracing::debug!(%error, "nayuta-daemon unavailable; passing keys through");
+                tracing::warn!(
+                    endpoint = %self.config.endpoint,
+                    %error,
+                    "nayuta-daemon unavailable; passing keys through"
+                );
                 self.client = None;
                 None
             }
@@ -117,7 +135,11 @@ impl TsfClient {
         match body(client) {
             Ok(value) => Some(value),
             Err(error) => {
-                tracing::debug!(%error, "nayuta-daemon request failed");
+                tracing::warn!(
+                    endpoint = %self.config.endpoint,
+                    %error,
+                    "nayuta-daemon request failed; dropping the connection"
+                );
                 self.drop_client();
                 None
             }
@@ -131,8 +153,10 @@ impl TsfClient {
         }
         let session = self.with_client(|client| client.create_session())?;
         if session == 0 {
+            tracing::warn!("daemon returned session id 0; treating the session as unavailable");
             return None;
         }
+        tracing::info!(session, "created nayuta-daemon session");
         self.session = Some(session);
         Some(session)
     }
@@ -148,8 +172,33 @@ impl TsfClient {
         key: &KeyEvent,
         surrounding_context: Option<&str>,
     ) -> Option<UiUpdate> {
-        let session = self.ensure_session()?;
-        self.with_client(|client| client.process_key(session, key, surrounding_context))
+        let Some(session) = self.ensure_session() else {
+            tracing::debug!(key = ?key.code, "process_key: no daemon session");
+            return None;
+        };
+        tracing::debug!(
+            session,
+            key = ?key.code,
+            ?key.modifiers,
+            context_chars = surrounding_context.map_or(0, str::len),
+            "process_key: sending to nayuta-daemon"
+        );
+        let update =
+            self.with_client(|client| client.process_key(session, key, surrounding_context));
+        match &update {
+            Some(update) => tracing::trace!(
+                session,
+                handled = update.handled,
+                preedit_chars = update
+                    .preedit
+                    .iter()
+                    .map(|span| span.text.chars().count())
+                    .sum::<usize>(),
+                "process_key: update received"
+            ),
+            None => tracing::debug!(session, key = ?key.code, "process_key: no update"),
+        }
+        update
     }
 
     /// Fires the live-conversion timer.
@@ -205,6 +254,70 @@ impl Default for TsfClient {
 ///
 /// A TSF DLL cannot use `std::env::current_exe()` (that is the host application), so the path comes
 /// from the module handle captured in `DllMain`.
+/// Gracefully stops `nayuta-daemon` and lets auto-spawn start a fresh one.
+///
+/// Runs on a background thread, because a language-bar menu callback must never stall the host's
+/// UI thread on a socket round trip. Every error is ignored: a missing or hung daemon simply gets
+/// replaced by the next `connect_or_spawn` from the text service.
+pub fn restart_daemon_in_background(config: ClientConfig) {
+    let _ = std::thread::Builder::new()
+        .name("nayuta-daemon-restart".to_string())
+        .spawn(move || {
+            let mut connect_config = config.clone();
+            connect_config.auto_spawn = false;
+            if let Ok(mut client) = NayutaClient::connect(connect_config) {
+                if let Err(error) = client.shutdown() {
+                    tracing::warn!(%error, "nayuta-daemon refused Shutdown during restart");
+                }
+            }
+            // Bring a daemon back immediately so the next keystroke finds one; a failure here is
+            // harmless because `TsfClient` also auto-spawns on demand.
+            match NayutaClient::connect_or_spawn(config) {
+                Ok(_) => {
+                    tracing::info!("nayuta-daemon restarted from the language-bar menu");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "nayuta-daemon could not be restarted");
+                }
+            }
+        });
+}
+
+/// Launches `nayuta-settings.exe` next to this DLL without waiting for it.
+///
+/// A missing binary (or a spawn denied by an AppContainer host) is logged and ignored, so the menu
+/// item never fails the TSF callback.
+pub fn launch_settings() {
+    let Some(bin) = settings_bin_near_module() else {
+        tracing::warn!("nayuta-settings.exe was not found next to nayuta_tsf.dll");
+        return;
+    };
+    match std::process::Command::new(&bin).spawn() {
+        Ok(_) => tracing::info!(bin = %bin.display(), "launched nayuta-settings"),
+        Err(error) => tracing::warn!(
+            bin = %bin.display(),
+            %error,
+            "could not launch nayuta-settings"
+        ),
+    }
+}
+
+/// Path of `nayuta-settings.exe` next to this DLL, when it is installed there.
+#[cfg(windows)]
+pub fn settings_bin_near_module() -> Option<PathBuf> {
+    let module = crate::module_handle()?;
+    let dll_path = crate::register::module_path(module)?;
+    let dir = std::path::Path::new(&dll_path).parent()?;
+    let candidate = dir.join(SETTINGS_BIN_FILE);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Non-Windows stub: the TSF service only exists on Windows.
+#[cfg(not(windows))]
+pub fn settings_bin_near_module() -> Option<PathBuf> {
+    None
+}
+
 #[cfg(windows)]
 pub fn daemon_bin_near_module() -> Option<PathBuf> {
     let module = crate::module_handle()?;

@@ -35,9 +35,10 @@ use windows::Win32::UI::TextServices::{
     ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
     ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
     ITfDocumentMgr, ITfEditSession, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
-    ITfSource, ITfTextInputProcessor, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
-    ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    ITfLangBarItemMgr, ITfSource, ITfTextInputProcessor, ITfTextInputProcessorEx,
+    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr,
+    ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
@@ -49,6 +50,7 @@ use crate::guids::{
     GUID_DISPLAY_ATTR_AMBIGUOUS, GUID_DISPLAY_ATTR_INPUT, GUID_DISPLAY_ATTR_SELECTED,
 };
 use crate::keys;
+use crate::langbar::{LangBarActions, LangBarHandle};
 use crate::timer::LiveTimer;
 
 /// Mutable state of one activated text service instance.
@@ -73,6 +75,9 @@ struct ServiceState {
     key_sink: Option<ITfKeyEventSink>,
     /// This object as `ITfCompositionSink`, passed to `StartComposition`.
     composition_sink: Option<ITfCompositionSink>,
+    /// Language-bar button and the manager it was added to (removed on deactivate).
+    langbar: Option<LangBarHandle>,
+    langbar_mgr: Option<ITfLangBarItemMgr>,
 }
 
 impl ServiceState {
@@ -92,6 +97,8 @@ impl ServiceState {
             timer: None,
             key_sink: None,
             composition_sink: None,
+            langbar: None,
+            langbar_mgr: None,
         }
     }
 }
@@ -141,7 +148,12 @@ impl NayutaTextService {
     }
 
     fn activate(&self, thread_mgr: &ITfThreadMgr, tid: u32, sinks: Sinks) -> Result<()> {
+        // Idempotent: covers hosts that activate the service without going through
+        // `DllGetClassObject` in this process (e.g. a cached COM object).
+        crate::log::init();
+        let shared = Rc::clone(&self.state);
         let Ok(mut state) = self.state.try_borrow_mut() else {
+            tracing::debug!("activate skipped: service state is already borrowed");
             return Ok(());
         };
         state.thread_mgr = Some(thread_mgr.clone());
@@ -149,28 +161,74 @@ impl NayutaTextService {
         state.key_sink = Some(sinks.key.clone());
         state.composition_sink = Some(sinks.composition);
 
-        if let Ok(source) = thread_mgr.cast::<ITfSource>() {
-            let sink: IUnknown = sinks.thread.cast()?;
-            if let Ok(cookie) =
-                unsafe { source.AdviseSink(&<ITfThreadMgrEventSink as Interface>::IID, &sink) }
-            {
-                state.thread_event_source = Some((source, cookie));
+        let thread_sink = match thread_mgr.cast::<ITfSource>() {
+            Ok(source) => {
+                let sink: IUnknown = sinks.thread.cast()?;
+                match unsafe {
+                    source.AdviseSink(&<ITfThreadMgrEventSink as Interface>::IID, &sink)
+                } {
+                    Ok(cookie) => {
+                        state.thread_event_source = Some((source, cookie));
+                        tracing::info!(cookie, "advised ITfThreadMgrEventSink");
+                        true
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "AdviseSink(ITfThreadMgrEventSink) failed");
+                        false
+                    }
+                }
             }
-        }
-        if let Ok(keystroke_mgr) = thread_mgr.cast::<ITfKeystrokeMgr>() {
-            if unsafe { keystroke_mgr.AdviseKeyEventSink(tid, &sinks.key, true) }.is_ok() {
-                state.keystroke_mgr = Some(keystroke_mgr);
+            Err(error) => {
+                tracing::warn!(%error, "thread manager has no ITfSource");
+                false
             }
-        }
+        };
+        let key_sink = match thread_mgr.cast::<ITfKeystrokeMgr>() {
+            Ok(keystroke_mgr) => {
+                match unsafe { keystroke_mgr.AdviseKeyEventSink(tid, &sinks.key, true) } {
+                    Ok(()) => {
+                        state.keystroke_mgr = Some(keystroke_mgr);
+                        tracing::info!(client_id = tid, "advised ITfKeyEventSink");
+                        true
+                    }
+                    Err(error) => {
+                        tracing::error!(client_id = tid, %error, "AdviseKeyEventSink failed");
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "thread manager has no ITfKeystrokeMgr");
+                false
+            }
+        };
 
-        state.atoms = resolve_display_atoms().unwrap_or_default();
-        let open = read_open(thread_mgr).unwrap_or(true);
+        state.atoms = match resolve_display_atoms() {
+            Some(atoms) => atoms,
+            None => {
+                tracing::warn!("display attribute GUIDs could not be registered");
+                DisplayAtoms::default()
+            }
+        };
+        // Always start activated threads in Japanese mode rather than inheriting Windows'
+        // default closed compartment state.
+        let open = true;
         write_open(&mut state, open);
 
         state.window = CandidateWindow::new();
         let weak = Rc::downgrade(&self.state);
         state.timer = LiveTimer::new(Rc::new(move || live_timer_fired(&weak)));
-        tracing::info!(client_id = tid, open, "nayuta text service activated");
+
+        let langbar = add_langbar(&mut state, thread_mgr, &shared);
+        tracing::info!(
+            client_id = tid,
+            open,
+            thread_sink,
+            key_sink,
+            langbar,
+            daemon_endpoint = %state.client.config().endpoint,
+            "nayuta text service activated"
+        );
         Ok(())
     }
 
@@ -187,6 +245,9 @@ impl NayutaTextService {
             window.destroy();
         }
         state.window = None;
+        if let (Some(mgr), Some(langbar)) = (state.langbar_mgr.take(), state.langbar.take()) {
+            let _ = unsafe { mgr.RemoveItem(&langbar.item) };
+        }
         if let Some((source, cookie)) = state.thread_event_source.take() {
             let _ = unsafe { source.UnadviseSink(cookie) };
         }
@@ -292,18 +353,29 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         _lparam: LPARAM,
     ) -> Result<BOOL> {
         let Ok(state) = self.state.try_borrow() else {
+            tracing::debug!("OnTestKeyDown: state borrowed; passing key through");
             return Ok(FALSE);
         };
         let vk = virtual_key(wparam);
         let modifiers = current_modifiers();
         let translated = translated_char(vk);
-        Ok(BOOL::from(keys::should_eat_key(
+        let eat = keys::should_eat_key(
             vk,
             translated,
             modifiers,
             state.open,
             state.composition.is_some(),
-        )))
+        );
+        tracing::debug!(
+            vk = format_args!("{vk:#04x}"),
+            ?modifiers,
+            translated = ?translated,
+            open = state.open,
+            composing = state.composition.is_some(),
+            eat,
+            "OnTestKeyDown"
+        );
+        Ok(BOOL::from(eat))
     }
 
     fn OnTestKeyUp(
@@ -321,41 +393,81 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
             None => match self.state.try_borrow() {
                 Ok(state) => match state.context.clone() {
                     Some(context) => context,
-                    None => return Ok(FALSE),
+                    None => {
+                        tracing::debug!("OnKeyDown: no context; passing key through");
+                        return Ok(FALSE);
+                    }
                 },
-                Err(_) => return Ok(FALSE),
+                Err(_) => {
+                    tracing::debug!("OnKeyDown: state borrowed; passing key through");
+                    return Ok(FALSE);
+                }
             },
         };
         let (open, composing) = match self.state.try_borrow() {
             Ok(state) => (state.open, state.composition.is_some()),
-            Err(_) => return Ok(FALSE),
+            Err(_) => {
+                tracing::debug!("OnKeyDown: state borrowed; passing key through");
+                return Ok(FALSE);
+            }
         };
 
         let vk = virtual_key(wparam);
         let modifiers = current_modifiers();
         if keys::is_ime_toggle_key(vk, modifiers) {
+            tracing::info!(
+                vk = format_args!("{vk:#04x}"),
+                ?modifiers,
+                open,
+                "IME toggle key"
+            );
             toggle_open(&self.state, &context);
             return Ok(TRUE);
         }
 
         let translated = translated_char(vk);
-        if !keys::should_eat_key(vk, translated, modifiers, open, composing) {
+        let eat = keys::should_eat_key(vk, translated, modifiers, open, composing);
+        tracing::debug!(
+            vk = format_args!("{vk:#04x}"),
+            ?modifiers,
+            translated = ?translated,
+            open,
+            composing,
+            eat,
+            "OnKeyDown"
+        );
+        if !eat {
             return Ok(FALSE);
         }
         let Some(key) = keys::translate_vk(vk, translated, modifiers) else {
+            tracing::debug!(
+                vk = format_args!("{vk:#04x}"),
+                "OnKeyDown: key does not translate"
+            );
             return Ok(FALSE);
         };
 
         let surrounding = read_surrounding(&self.state, &context);
+        tracing::trace!(
+            context_chars = surrounding.as_deref().map_or(0, str::len),
+            "OnKeyDown: surrounding context read"
+        );
         let update = match self.state.try_borrow_mut() {
             Ok(mut state) => {
                 state.context = Some(context.clone());
                 state.client.process_key(&key, surrounding.as_deref())
             }
-            Err(_) => return Ok(FALSE),
+            Err(_) => {
+                tracing::debug!("OnKeyDown: state borrowed before daemon call; passing through");
+                return Ok(FALSE);
+            }
         };
         let Some(update) = update else {
             // The daemon is unavailable: forward the key so typing still works.
+            tracing::debug!(
+                key = ?key.code,
+                "OnKeyDown: no daemon update; passing key through to the application"
+            );
             return Ok(FALSE);
         };
 
@@ -364,6 +476,15 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
             || !update.preedit.is_empty()
             || update.candidates.is_some()
             || update.aux_text.is_some();
+        tracing::debug!(
+            key = ?key.code,
+            handled,
+            needs_render,
+            preedit_chars = update.preedit.iter().map(|span| span.text.chars().count()).sum::<usize>(),
+            commit_chars = update.commit_text.as_deref().map_or(0, str::len),
+            candidates = update.candidates.as_ref().map_or(0, |list| list.items.len()),
+            "OnKeyDown: daemon update"
+        );
         if handled || needs_render {
             apply_update(&self.state, &context, update);
         }
@@ -531,7 +652,14 @@ fn read_surrounding(state: &Rc<RefCell<ServiceState>>, context: &ITfContext) -> 
     let requested = unsafe { context.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READ) };
     match requested {
         Ok(hr) if hr.is_ok() => take_slot(&out),
-        _ => None,
+        Ok(hr) => {
+            tracing::debug!(client_id = tid, ?hr, "read-context edit session rejected");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(client_id = tid, %error, "read-context RequestEditSession failed");
+            None
+        }
     }
 }
 
@@ -556,9 +684,13 @@ fn apply_update(state: &Rc<RefCell<ServiceState>>, context: &ITfContext, update:
     );
     let session: ITfEditSession = session.into();
     match unsafe { context.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READWRITE) } {
-        Ok(hr) if hr.is_ok() => {}
-        Ok(hr) => tracing::debug!(?hr, "TSF rejected the render edit session"),
-        Err(error) => tracing::debug!(%error, "RequestEditSession failed"),
+        Ok(hr) if hr.is_ok() => tracing::debug!(client_id = tid, "render edit session applied"),
+        Ok(hr) => tracing::warn!(client_id = tid, ?hr, "TSF rejected the render edit session"),
+        Err(error) => tracing::warn!(
+            client_id = tid,
+            %error,
+            "RequestEditSession failed for the render edit session"
+        ),
     }
 
     let weak = Rc::downgrade(state);
@@ -674,7 +806,11 @@ fn focus_out(state: &Rc<RefCell<ServiceState>>) {
             Ok(mut state) => state.client.focus_out(),
             Err(_) => None,
         };
-        apply_update(state, &context, update.unwrap_or_else(UiUpdate::passthrough));
+        apply_update(
+            state,
+            &context,
+            update.unwrap_or_else(UiUpdate::passthrough),
+        );
     }
     let Ok(mut state) = state.try_borrow_mut() else {
         return;
@@ -703,6 +839,11 @@ fn toggle_open(state: &Rc<RefCell<ServiceState>>, context: &ITfContext) {
     state.composition = None;
     let _ = state.client.reset();
     write_open(&mut state, !open);
+    // Repaint after the borrow ends: `OnUpdate` re-enters this item's `GetText`/`GetStatus`,
+    // which read the same state.
+    let langbar = state.langbar.as_ref().map(|langbar| langbar.sinks.clone());
+    drop(state);
+    crate::langbar::notify_update(langbar.as_ref());
     tracing::debug!(open = !open, "IME toggled");
 }
 
@@ -724,14 +865,93 @@ fn write_open(state: &mut ServiceState, open: bool) {
     let _ = unsafe { compartment.SetValue(state.client_id, &value) };
 }
 
-/// Reads the keyboard open/close compartment.
-fn read_open(thread_mgr: &ITfThreadMgr) -> Option<bool> {
-    let compartments = thread_mgr.cast::<ITfCompartmentMgr>().ok()?;
-    let compartment =
-        unsafe { compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }.ok()?;
-    let value = unsafe { compartment.GetValue() }.ok()?;
-    let open = i32::try_from(&value).ok()?;
-    Some(open != 0)
+
+/// Creates the language-bar button and adds it to the thread's item manager.
+///
+/// A manager that is missing or rejects the item only costs the taskbar icon, never activation.
+fn add_langbar(
+    state: &mut ServiceState,
+    thread_mgr: &ITfThreadMgr,
+    shared: &Rc<RefCell<ServiceState>>,
+) -> bool {
+    // A host that re-activates without deactivating must not leave the old item registered.
+    if let (Some(previous_mgr), Some(previous)) = (state.langbar_mgr.take(), state.langbar.take()) {
+        let _ = unsafe { previous_mgr.RemoveItem(&previous.item) };
+    }
+    let Ok(mgr) = thread_mgr.cast::<ITfLangBarItemMgr>() else {
+        tracing::warn!("thread manager has no ITfLangBarItemMgr; no taskbar indicator");
+        return false;
+    };
+
+    let open_state = Rc::downgrade(shared);
+    let is_open: Rc<dyn Fn() -> bool> = Rc::new(move || {
+        open_state
+            .upgrade()
+            .and_then(|state| state.try_borrow().ok().map(|state| state.open))
+            .unwrap_or(false)
+    });
+    let toggle_state = Rc::downgrade(shared);
+    let toggle: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(state) = toggle_state.upgrade() {
+            toggle_open_from_langbar(&state);
+        }
+    });
+    let restart_config = state.client.config().clone();
+    let langbar = LangBarHandle::new(LangBarActions {
+        is_open,
+        toggle,
+        open_settings: Rc::new(crate::client::launch_settings),
+        restart_daemon: Rc::new(move || {
+            crate::client::restart_daemon_in_background(restart_config.clone());
+        }),
+    });
+
+    match unsafe { mgr.AddItem(&langbar.item) } {
+        Ok(()) => {
+            tracing::info!("added the Nayuta language-bar button");
+            state.langbar = Some(langbar);
+            state.langbar_mgr = Some(mgr);
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "ITfLangBarItemMgr::AddItem failed");
+            false
+        }
+    }
+}
+
+/// Toggles Japanese input from the language-bar button, where no TSF context is available.
+fn toggle_open_from_langbar(state: &Rc<RefCell<ServiceState>>) {
+    // Ending a live composition inside the document is what removes the preedit underline; the
+    // same empty-preedit update the keyboard toggle path uses does that.
+    let (composing, context) = match state.try_borrow() {
+        Ok(state) => (state.composition.is_some(), state.context.clone()),
+        Err(_) => return,
+    };
+    if let (true, Some(context)) = (composing, context) {
+        let update = match state.try_borrow_mut() {
+            Ok(mut state) => state.client.reset(),
+            Err(_) => None,
+        };
+        apply_update(
+            state,
+            &context,
+            update.unwrap_or_else(UiUpdate::passthrough),
+        );
+    }
+    let sinks = {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return;
+        };
+        state.composition = None;
+        let _ = state.client.reset();
+        let open = !state.open;
+        write_open(&mut state, open);
+        tracing::info!(open, "IME toggled from the language-bar button");
+        state.langbar.as_ref().map(|langbar| langbar.sinks.clone())
+    };
+    // Repaint outside the borrow: `OnUpdate` re-enters `GetText`/`GetStatus`.
+    crate::langbar::notify_update(sinks.as_ref());
 }
 
 /// Registers the three display attribute GUIDs and returns their `TfGuidAtom`s.

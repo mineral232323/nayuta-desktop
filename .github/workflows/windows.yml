@@ -4,13 +4,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main, master, mineral232323/nayuta-desktop-stack]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
-      - "frontends/windows/**"
-      - "apps/nayuta-settings/**"
-      - ".github/workflows/windows.yml"
+    tags: ["v*"]
+    # No `paths:` here: GitHub applies path filters to tag pushes too, so a release tag whose
+    # commit did not touch these files would silently skip the build and the Release step.
   pull_request:
     paths:
       - "Cargo.toml"
@@ -20,9 +16,15 @@ on:
       - "apps/nayuta-settings/**"
       - ".github/workflows/windows.yml"
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Upstream repository whose latest release APK carries the dictionary and model assets.
+  ASSET_SOURCE_REPO: mineral232323/nayuta
+  ONNXRUNTIME_VERSION: 1.20.1
 
 jobs:
   build:
@@ -103,6 +105,65 @@ jobs:
       - name: Build nayuta-settings
         run: cargo build --release --manifest-path apps\nayuta-settings\Cargo.toml
 
+      - name: Fetch onnxruntime.dll (win-x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:ONNXRUNTIME_VERSION
+          $zip = Join-Path $env:RUNNER_TEMP "onnxruntime-win-x64-$version.zip"
+          $url = "https://github.com/microsoft/onnxruntime/releases/download/v$version/onnxruntime-win-x64-$version.zip"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          $extract = Join-Path $env:RUNNER_TEMP "onnxruntime-$version"
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+          $dll = Get-ChildItem -Path $extract -Filter 'onnxruntime.dll' -Recurse |
+            Where-Object { $_.FullName -match '(?i)win-x64' } |
+            Select-Object -First 1
+          if (-not $dll) { throw 'onnxruntime.dll not found in the release zip' }
+          Copy-Item -LiteralPath $dll.FullName -Destination 'onnxruntime.dll' -Force
+          Get-Item -LiteralPath 'onnxruntime.dll' | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Fetch dictionary and model assets from the upstream APK
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:ASSET_SOURCE_REPO
+          $download = Join-Path $env:RUNNER_TEMP 'nayuta-apk'
+          New-Item -ItemType Directory -Path $download -Force | Out-Null
+
+          # The APK is a zip; download it from the latest published release of the upstream repo.
+          gh release download --repo $repo --pattern '*.apk' --dir $download --clobber
+          $apk = Get-ChildItem -LiteralPath $download -Filter '*.apk' |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $apk) { throw "no .apk found in the latest release of $repo" }
+          Write-Host "Using $($apk.FullName)"
+
+          $zip = Join-Path $download 'nayuta-apk.zip'
+          Copy-Item -LiteralPath $apk.FullName -Destination $zip -Force
+          $extract = Join-Path $download 'extracted'
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+
+          $sourceAssets = Join-Path $extract 'assets'
+          if (-not (Test-Path -LiteralPath $sourceAssets)) {
+            throw "the APK does not contain an assets/ directory"
+          }
+          New-Item -ItemType Directory -Path 'assets' -Force | Out-Null
+          foreach ($sub in @('dict', 'model')) {
+            $src = Join-Path $sourceAssets $sub
+            if (-not (Test-Path -LiteralPath $src)) { throw "APK assets/$sub is missing" }
+            $dst = Join-Path 'assets' $sub
+            New-Item -ItemType Directory -Path $dst -Force | Out-Null
+            Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+          }
+          $lexicon = 'assets/dict/lexicon.ndict'
+          if (-not (Test-Path -LiteralPath $lexicon)) {
+            throw "$lexicon is missing after extracting the APK assets"
+          }
+          Get-ChildItem -LiteralPath 'assets' -Recurse -File |
+            Select-Object FullName, Length | Format-Table -AutoSize
+
       - name: Assemble bundle
         shell: pwsh
         run: |
@@ -145,3 +206,56 @@ jobs:
           path: dist/nayuta-windows-x64.zip
           if-no-files-found: error
           retention-days: 30
+
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            Write-Host 'Inno Setup 6 not found; installing with Chocolatey'
+            choco install innosetup --version=6.3.3 -y --no-progress
+            $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) { throw 'ISCC.exe not found after installation' }
+          Write-Host "Using $iscc"
+          & $iscc 'frontends\windows\installer\nayuta.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath 'dist\NayutaSetup-x64.exe')) {
+            throw 'dist\NayutaSetup-x64.exe was not produced'
+          }
+          Get-Item -LiteralPath 'dist\NayutaSetup-x64.exe' | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: NayutaSetup-x64
+          path: dist/NayutaSetup-x64.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
+          $prerelease = $tag -match '-'
+          # Create the release if it does not exist yet, then attach both deliverables.
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            if ($prerelease) {
+              gh release create $tag --title $tag --generate-notes --prerelease
+            }
+            else {
+              gh release create $tag --title $tag --generate-notes
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create $tag failed" }
+          }
+          gh release upload $tag 'dist\NayutaSetup-x64.exe' 'dist\nayuta-windows-x64.zip' --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload $tag failed" }
