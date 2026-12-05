@@ -242,6 +242,21 @@ fn restart_daemon() -> Result<(), String> {
 }
 
 fn main() {
+    // On Wayland sessions, GTK3's `im-fcitx5.so` module misreports the WebKitGTK preedit caret
+    // offset (anchoring it before the preedit text), whereas GTK3's native `wayland` IM module
+    // (`zwp_text_input_v3`) places the caret accurately at the end of the preedit.
+    #[cfg(target_os = "linux")]
+    {
+        let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let forced_x11 = std::env::var("GDK_BACKEND")
+            .map(|v| v.trim().eq_ignore_ascii_case("x11"))
+            .unwrap_or(false);
+        let keep_env = std::env::var_os("NAYUTA_KEEP_GTK_IM_MODULE").is_some();
+        if on_wayland && !forced_x11 && !keep_env {
+            std::env::set_var("GTK_IM_MODULE", "wayland");
+        }
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             #[cfg(target_os = "linux")]
