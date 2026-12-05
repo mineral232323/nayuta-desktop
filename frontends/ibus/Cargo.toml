@@ -1,0 +1,28 @@
+[package]
+name = "nayuta-ibus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nayuta IBus engine: pure Rust zbus D-Bus component for nayuta-daemon"
+
+[[bin]]
+name = "ibus-engine-nayuta"
+path = "src/main.rs"
+
+[lib]
+name = "nayuta_ibus"
+path = "src/lib.rs"
+
+[dependencies]
+nayuta-client = { path = "../../crates/nayuta-client" }
+nayuta-proto = { path = "../../crates/nayuta-proto" }
+zbus.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+futures-util = "0.3"

@@ -8,7 +8,7 @@ members = [
     "crates/nayuta-daemon",
     "crates/nayuta-client",
     "crates/nayuta-client-ffi",
-    # Phase 3: "frontends/ibus"
+    "frontends/ibus",
 ]
 
 [workspace.package]
