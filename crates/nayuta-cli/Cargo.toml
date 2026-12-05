@@ -1,0 +1,18 @@
+[package]
+name = "nayuta-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nayuta conversion CLI / REPL / parity harness"
+
+[[bin]]
+name = "nayuta-cli"
+path = "src/main.rs"
+
+[dependencies]
+nayuta-engine = { path = "../nayuta-engine" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

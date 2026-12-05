@@ -1,0 +1,19 @@
+[package]
+name = "nayuta-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nayuta conversion engine: .ndict mmap dictionary, bigram beam search, ONNX rerankers, online learning"
+
+[dependencies]
+memmap2.workspace = true
+unicode-normalization.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ort.workspace = true
+flate2.workspace = true
+indexmap.workspace = true
+dirs.workspace = true
+tempfile.workspace = true

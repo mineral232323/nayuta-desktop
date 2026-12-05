@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    # Phase 1: "crates/nayuta-engine", "crates/nayuta-cli"
+    "crates/nayuta-engine",
+    "crates/nayuta-cli",
     # Phase 2: "crates/nayuta-proto", "crates/nayuta-session", "crates/nayuta-daemon", "crates/nayuta-client", "crates/nayuta-client-ffi"
     # Phase 3: "frontends/ibus"
 ]
