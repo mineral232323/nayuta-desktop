@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nayuta 設定
+Name[en]=Nayuta Settings
+Comment=Nayuta 日本語入力の設定とユーザー辞書管理
+Comment[en]=Configure Nayuta Japanese Input Method and User Dictionary
+Exec=nayuta-settings
+Icon=input-keyboard
+Terminal=false
+Categories=Settings;System;Utility;
+Keywords=ime;japanese;nayuta;input;fcitx5;ibus;

@@ -1,0 +1,11 @@
+[package]
+name = "nayuta-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nayuta daemon client: local socket transport, auto-start, typed requests"
+
+[dependencies]
+nayuta-proto = { path = "../nayuta-proto" }
+interprocess.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  IBus component descriptor for the Nayuta Japanese IME.
+
+  Install it as $XDG_DATA_HOME/ibus/component/nayuta.xml (or /usr/share/ibus/component/), then run
+  `ibus-daemon -drx`; the engine is `ibus-engine-nayuta --ibus`. `ibus-engine-nayuta --xml` prints
+  this file verbatim.
+-->
+<component>
+    <name>org.freedesktop.IBus.Nayuta</name>
+    <description>Nayuta Japanese IME</description>
+    <exec>ibus-engine-nayuta --ibus</exec>
+    <version>0.1.0</version>
+    <author>Nayuta project</author>
+    <license>Apache-2.0</license>
+    <homepage>https://github.com/nayuta-ime/nayuta</homepage>
+    <textdomain>nayuta</textdomain>
+    <engines>
+        <engine>
+            <name>nayuta</name>
+            <language>ja</language>
+            <license>Apache-2.0</license>
+            <author>Nayuta project</author>
+            <layout>jp</layout>
+            <longname>Nayuta</longname>
+            <description>Romaji-kana input with neural segment conversion and live conversion</description>
+            <icon>ibus-keyboard</icon>
+            <rank>1</rank>
+        </engine>
+    </engines>
+</component>

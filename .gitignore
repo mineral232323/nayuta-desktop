@@ -1,0 +1,17 @@
+/target/
+**/build/
+**/build-*/
+/.deps/
+/assets
+/.cache/
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+.DS_Store
+.vscode/
+.idea/

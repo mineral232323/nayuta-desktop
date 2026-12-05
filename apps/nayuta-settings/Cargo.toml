@@ -1,0 +1,20 @@
+[package]
+name = "nayuta-settings"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cross-platform Tauri v2 settings app for Nayuta IME (vanilla HTML/CSS/JS, non-resident)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+nayuta-client = { path = "../../crates/nayuta-client" }
+nayuta-proto = { path = "../../crates/nayuta-proto" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "3"

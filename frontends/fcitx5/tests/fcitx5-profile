@@ -1,0 +1,15 @@
+# fcitx5 input method group used by the headless E2E test.
+#
+# Copied to $XDG_CONFIG_HOME/fcitx5/profile so the input context created by the testfrontend
+# module starts on the Nayuta input method; the harness also switches explicitly.
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=nayuta
+
+[Groups/0/Items/0]
+Name=nayuta
+Layout=
+
+[GroupOrder]
+0=Default

@@ -1,0 +1,10 @@
+[package]
+name = "nayuta-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nayuta input session: romaji-to-kana, live conversion, segment conversion state machine"
+
+[dependencies]
+nayuta-engine = { path = "../nayuta-engine" }
+nayuta-proto = { path = "../nayuta-proto" }

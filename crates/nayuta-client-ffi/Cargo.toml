@@ -1,0 +1,21 @@
+[package]
+name = "nayuta-client-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI for nayuta-client (static/dynamic library + cbindgen header)"
+
+[lib]
+name = "nayuta_client_ffi"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+nayuta-client = { path = "../nayuta-client" }
+nayuta-proto = { path = "../nayuta-proto" }
+
+[build-dependencies]
+cbindgen.workspace = true
+
+[dev-dependencies]
+nayuta-daemon = { path = "../nayuta-daemon" }
+tempfile.workspace = true
