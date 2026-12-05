@@ -1965,6 +1965,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "toml 0.8.23",
+ "webkit2gtk",
 ]
 
 [[package]]

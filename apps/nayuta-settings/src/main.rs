@@ -243,6 +243,24 @@ fn restart_daemon() -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(target_os = "linux")]
+            {
+                use tauri::Manager;
+                use webkit2gtk::{InputMethodContextExt, WebViewExt};
+                // `wry` calls `input_context.set_enable_preedit(false)` on WebKitGTK, which hides
+                // inline IME preedit inside `<input>` / `<textarea>` until commit. Re-enable it
+                // so Japanese composition renders inline naturally.
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.with_webview(|platform| {
+                        if let Some(im_ctx) = platform.inner().input_method_context() {
+                            im_ctx.set_enable_preedit(true);
+                        }
+                    });
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_state,
             save_config,
