@@ -292,6 +292,7 @@ int main(int argc, char *argv[]) {
   if (harness.ic == nullptr) {
     return summary();
   }
+  harness.ic->setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
 
   harness.commitWatcher = instance.watchEvent(
       fcitx::EventType::InputContextCommitString,
@@ -314,6 +315,10 @@ int main(int argc, char *argv[]) {
   harness.sendKey(FcitxKey_a);
   check(harness.clientPreedit() == "あ", "preedit_a",
         "actual=" + quote(harness.clientPreedit()));
+  check(harness.ic->inputPanel().clientPreedit().cursor() == 3,
+        "preedit_cursor_is_utf8_byte_end",
+        "actual=" +
+            std::to_string(harness.ic->inputPanel().clientPreedit().cursor()));
   harness.sendKey(FcitxKey_Escape);
   check(harness.clientPreedit().empty(), "escape_clears_preedit",
         "actual=" + quote(harness.clientPreedit()));

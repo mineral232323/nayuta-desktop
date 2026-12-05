@@ -125,7 +125,8 @@ fcitx::TextFormatFlags formatFlags(NayutaPreeditStyle style) {
   case NAYUTA_PREEDIT_UNDERLINE:
     return fcitx::TextFormatFlag::Underline;
   case NAYUTA_PREEDIT_SELECTED:
-    return fcitx::TextFormatFlag::HighLight;
+    return fcitx::TextFormatFlags(fcitx::TextFormatFlag::HighLight) |
+           fcitx::TextFormatFlag::Underline;
   case NAYUTA_PREEDIT_AMBIGUOUS:
     // A flagged segment is still an underline, but DontCommit keeps frontends with client-side
     // preedit from committing it verbatim.
@@ -476,15 +477,31 @@ void NayutaEngine::render(fcitx::InputContext *inputContext,
     }
   } else {
     fcitx::Text preedit;
-    fcitx::Text clientPreedit;
+    int cursorPos = -1;
+    int byteOffset = 0;
     for (std::size_t i = 0; i < update->preedit_len; ++i) {
       const NayutaPreeditSpan &span = update->preedit[i];
       const std::string text = span.text != nullptr ? span.text : "";
       preedit.append(text, formatFlags(span.style));
-      clientPreedit.append(text);
+      byteOffset += static_cast<int>(text.size());
+      if (span.style == NAYUTA_PREEDIT_SELECTED) {
+        cursorPos = byteOffset;
+      }
     }
-    panel.setPreedit(preedit);
-    panel.setClientPreedit(clientPreedit);
+    if (cursorPos < 0) {
+      cursorPos = byteOffset;
+    }
+    // GTK3 / WebKitGTK (fcitx5-gtk) requires a valid non-negative UTF-8 byte cursor and
+    // formatting attributes on clientPreedit to display inline composition properly.
+    preedit.setCursor(cursorPos);
+
+    if (inputContext->capabilityFlags().test(fcitx::CapabilityFlag::Preedit)) {
+      panel.setClientPreedit(preedit);
+      panel.setPreedit(fcitx::Text());
+    } else {
+      panel.setPreedit(preedit);
+      panel.setClientPreedit(fcitx::Text());
+    }
     state->preeditVisible = true;
     inputContext->updatePreedit();
   }

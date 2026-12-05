@@ -67,7 +67,7 @@
       <section class="panel is-active" id="panel-conversion" role="tabpanel">
         <header class="panel-header">
           <h1>変換・学習</h1>
-          <p class="panel-desc">ライブ変換のタイミング、オンライン学習、推論スレッド数を調整します。変更は即時反映されます。</p>
+          <p class="panel-desc">ライブ変換のタイミング、端末内の変換学習、推論スレッド数を調整します。変更は即時反映されます。</p>
         </header>
 
         <div class="card">
@@ -100,8 +100,8 @@
         <div class="card">
           <div class="setting-row">
             <div class="setting-copy">
-              <label for="opt-online-learning" class="setting-title">オンライン学習</label>
-              <p class="setting-help">選んだ変換候補を軽量リランカーへ記録し、次回の変換順位に反映します。</p>
+              <label for="opt-online-learning" class="setting-title">変換学習（ローカル）</label>
+              <p class="setting-help">選んだ変換候補をこの PC 内にだけ保存し、次回の変換順位に反映します（外部には送信されません）。</p>
             </div>
             <label class="switch">
               <input type="checkbox" id="opt-online-learning" />
@@ -112,7 +112,7 @@
           <div class="setting-row">
             <div class="setting-copy">
               <span class="setting-title">学習データのリセット</span>
-              <p class="setting-help">現在の学習回数: <strong id="learning-count" class="mono">0</strong> 回。変換の癖を初期化したいときに実行します。</p>
+              <p class="setting-help">現在のローカル学習回数: <strong id="learning-count" class="mono">0</strong> 回。変換の癖を初期化したいときに実行します。</p>
             </div>
             <div class="inline-actions" id="reset-learning-controls">
               <button type="button" class="btn btn-secondary" id="btn-reset-learning">リセット</button>
@@ -289,7 +289,7 @@
             <span class="metric-value" id="st-refiner">-</span>
           </div>
           <div class="metric-card">
-            <span class="metric-label">オンライン学習</span>
+            <span class="metric-label">変換学習（ローカル）</span>
             <span class="metric-value mono" id="st-updates">-</span>
           </div>
         </div>

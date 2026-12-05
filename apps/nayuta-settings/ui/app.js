@@ -282,7 +282,7 @@
     setResetConfirmVisible(false);
     try {
       await invoke("reset_learning");
-      showToast("オンライン学習データを初期化しました");
+      showToast("ローカル学習データを初期化しました");
       await loadState(true);
     } catch (err) {
       showToast(`初期化エラー: ${err}`, true);
