@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use crate::assets::{resolve_assets_dir, resolve_data_dir};
 use crate::bert::{BertScorer, OnlineLearner, SpanRequest, SurfaceRefiner, MAX_READ};
@@ -126,7 +126,7 @@ pub struct NayutaEngine {
     dictionary: Dictionary,
     bigram: Option<BigramLM>,
     english: Option<EnglishLexicon>,
-    english_words: EnglishWordList,
+    english_words: RwLock<EnglishWordList>,
     user_dict: Mutex<UserDictionary>,
     vocab: CharVocab,
     scorer: Option<BertScorer>,
@@ -245,7 +245,7 @@ impl NayutaEngine {
             dictionary,
             bigram,
             english,
-            english_words,
+            english_words: RwLock::new(english_words),
             user_dict: Mutex::new(user_dict),
             vocab,
             scorer,
@@ -353,6 +353,52 @@ impl NayutaEngine {
         if let Some(learner) = self.lock_learner().as_mut() {
             learner.reset()?;
         }
+        Ok(())
+    }
+
+    /// Number of words in the active English word list.
+    pub fn english_word_count(&self) -> usize {
+        self.english_words
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Reads `<data_dir>/en_words.txt` (returns an empty string if it does not exist yet).
+    pub fn read_user_english_words(&self) -> Result<String> {
+        let path = self.data_dir.join("en_words.txt");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(EngineError::Io { path, source: e }),
+        }
+    }
+
+    /// Atomically saves `<data_dir>/en_words.txt` and reloads the in-memory English word list.
+    pub fn write_user_english_words(&self, content: &str) -> Result<()> {
+        let path = self.data_dir.join("en_words.txt");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| EngineError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        let tmp = self
+            .data_dir
+            .join(format!("en_words.txt.tmp.{}", std::process::id()));
+        std::fs::write(&tmp, content).map_err(|source| EngineError::Io {
+            path: tmp.clone(),
+            source,
+        })?;
+        std::fs::rename(&tmp, &path).map_err(|source| EngineError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let rebuilt = EnglishWordList::build(self.english.as_ref(), Some(&path));
+        *self
+            .english_words
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rebuilt;
         Ok(())
     }
 
@@ -770,11 +816,18 @@ impl Converter for NayutaEngine {
     }
 
     fn english_word(&self, word: &str) -> Option<String> {
-        self.english_words.lookup(word).map(str::to_string)
+        self.english_words
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(word)
+            .map(str::to_string)
     }
 
     fn has_english_prefix(&self, prefix: &str) -> bool {
-        self.english_words.has_prefix(prefix)
+        self.english_words
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_prefix(prefix)
     }
 }
 

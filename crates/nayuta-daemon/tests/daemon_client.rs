@@ -400,3 +400,70 @@ fn socket_directly_in_the_system_temp_dir_binds() {
     handle.join();
     assert!(!socket.exists(), "the socket file is removed on shutdown");
 }
+
+#[test]
+fn config_persists_to_toml_and_updates_active_sessions_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cfg.sock");
+    let data = dir.path().join("data");
+    let config_path = dir.path().join("config.toml");
+
+    let Some(assets) = assets_dir() else {
+        eprintln!("skipping: assets not available");
+        return;
+    };
+    let handle = DaemonServer::bind(DaemonConfig {
+        socket: socket.to_string_lossy().into_owned(),
+        assets: Some(assets),
+        data: Some(data),
+        config_path: config_path.clone(),
+        ..DaemonConfig::default()
+    })
+    .unwrap()
+    .spawn();
+
+    let mut client = connect(&socket.to_string_lossy());
+    wait_for_engine(&mut client);
+
+    let session = client.create_session().unwrap();
+    let u = client.process_key(session, &KeyEvent::ch('a'), None).unwrap();
+    assert_eq!(u.live_convert_after_ms, Some(500));
+    client.reset(session).unwrap();
+
+    // Update live config via IPC: disable live conversion, disable shift_latin, set candidates mode.
+    let mut cfg = client.get_config().unwrap();
+    cfg.live_conversion = false;
+    cfg.live_conversion_ms = 750;
+    cfg.shift_latin = false;
+    cfg.auto_english = nayuta_proto::AutoEnglishConfig::Candidates;
+    cfg.auto_return_to_japanese = false;
+    cfg.online_learning = false;
+    cfg.intra_threads = 4;
+    let saved = client.set_config(&cfg).unwrap();
+    assert_eq!(saved, cfg);
+
+    // Must be persisted on disk and reload cleanly.
+    assert!(config_path.exists());
+    let reloaded = nayuta_daemon::load_config_file(&config_path);
+    assert_eq!(reloaded, cfg);
+
+    // Already-open session reflects the new config immediately without recreating it.
+    let u2 = client.process_key(session, &KeyEvent::ch('a'), None).unwrap();
+    assert_eq!(u2.live_convert_after_ms, None);
+    client.reset(session).unwrap();
+
+    // Custom English words round-trip and reload immediately.
+    assert_eq!(client.english_words_get().unwrap(), "");
+    client.english_words_set("# custom\nmycustomtool\n").unwrap();
+    assert!(client
+        .english_words_get()
+        .unwrap()
+        .contains("mycustomtool"));
+
+    // Reset learning succeeds cleanly.
+    client.reset_learning().unwrap();
+
+    client.destroy_session(session).unwrap();
+    handle.shutdown();
+    handle.join();
+}

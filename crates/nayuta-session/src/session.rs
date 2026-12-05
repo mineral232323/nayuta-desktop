@@ -8,7 +8,8 @@ use std::fmt;
 
 use nayuta_engine::{Converter, BERT_MAX_CANDIDATES};
 use nayuta_proto::{
-    CandidateList, EngineStatus, KeyCode, KeyEvent, PreeditSpan, PreeditStyle, UiUpdate,
+    AutoEnglishConfig, CandidateList, EngineStatus, KeyCode, KeyEvent, NayutaConfig, PreeditSpan,
+    PreeditStyle, UiUpdate,
 };
 
 use crate::romaji::{is_romaji_char, RomajiState};
@@ -46,6 +47,26 @@ impl AutoEnglishMode {
             "candidates" | "candidate" => Some(AutoEnglishMode::Candidates),
             "off" | "0" | "false" | "none" => Some(AutoEnglishMode::Off),
             _ => None,
+        }
+    }
+}
+
+impl From<AutoEnglishConfig> for AutoEnglishMode {
+    fn from(value: AutoEnglishConfig) -> Self {
+        match value {
+            AutoEnglishConfig::Auto => AutoEnglishMode::Auto,
+            AutoEnglishConfig::Candidates => AutoEnglishMode::Candidates,
+            AutoEnglishConfig::Off => AutoEnglishMode::Off,
+        }
+    }
+}
+
+impl From<AutoEnglishMode> for AutoEnglishConfig {
+    fn from(value: AutoEnglishMode) -> Self {
+        match value {
+            AutoEnglishMode::Auto => AutoEnglishConfig::Auto,
+            AutoEnglishMode::Candidates => AutoEnglishConfig::Candidates,
+            AutoEnglishMode::Off => AutoEnglishConfig::Off,
         }
     }
 }
@@ -133,7 +154,10 @@ pub struct Session {
     selected: Vec<usize>,
     focused: usize,
     live_delay_ms: u32,
+    shift_latin: bool,
     auto_english: AutoEnglishMode,
+    auto_return_to_japanese: bool,
+    online_learning: bool,
     /// Whether the current `LatinComposing` session was entered automatically (from lowercase
     /// `AutoEnglishMode::Auto`) rather than explicitly via `Shift + letter`.
     auto_latin: bool,
@@ -149,7 +173,10 @@ impl fmt::Debug for Session {
             .field("segments", &self.segments.len())
             .field("focused", &self.focused)
             .field("live_delay_ms", &self.live_delay_ms)
+            .field("shift_latin", &self.shift_latin)
             .field("auto_english", &self.auto_english)
+            .field("auto_return_to_japanese", &self.auto_return_to_japanese)
+            .field("online_learning", &self.online_learning)
             .field("auto_latin", &self.auto_latin)
             .finish()
     }
@@ -216,9 +243,31 @@ impl Session {
             selected: Vec::new(),
             focused: 0,
             live_delay_ms,
+            shift_latin: true,
             auto_english,
+            auto_return_to_japanese: true,
+            online_learning: true,
             auto_latin: false,
         }
+    }
+
+    /// A session initialized from [`NayutaConfig`].
+    pub fn from_config(config: &NayutaConfig) -> Self {
+        let mut session = Session::with_options(
+            config.effective_live_delay_ms(),
+            config.auto_english.into(),
+        );
+        session.apply_config(config);
+        session
+    }
+
+    /// Applies updated user configuration without clearing in-progress input.
+    pub fn apply_config(&mut self, config: &NayutaConfig) {
+        self.live_delay_ms = config.effective_live_delay_ms();
+        self.shift_latin = config.shift_latin;
+        self.auto_english = config.auto_english.into();
+        self.auto_return_to_japanese = config.auto_return_to_japanese;
+        self.online_learning = config.online_learning;
     }
 
     /// Configured live-conversion delay in milliseconds.
@@ -395,7 +444,7 @@ impl Session {
             return UiUpdate::passthrough();
         }
         match &key.code {
-            KeyCode::Char(c) if is_latin_trigger(*c, key.modifiers.shift) => {
+            KeyCode::Char(c) if self.shift_latin && is_latin_trigger(*c, key.modifiers.shift) => {
                 self.enter_latin(latin_char(*c, key.modifiers.shift), None)
             }
             KeyCode::Char(c) if is_typing_char(*c, key) => {
@@ -484,7 +533,7 @@ impl Session {
             return self.composing_ui(false);
         }
         match &key.code {
-            KeyCode::Char(c) if is_latin_trigger(*c, key.modifiers.shift) => {
+            KeyCode::Char(c) if self.shift_latin && is_latin_trigger(*c, key.modifiers.shift) => {
                 self.absorb_pending_romaji();
                 let prev = std::mem::take(&mut self.reading);
                 self.enter_latin(latin_char(*c, key.modifiers.shift), Some(prev))
@@ -578,7 +627,7 @@ impl Session {
             return self.current_ui(false);
         }
         match &key.code {
-            KeyCode::Char(c) if is_latin_trigger(*c, key.modifiers.shift) => {
+            KeyCode::Char(c) if self.shift_latin && is_latin_trigger(*c, key.modifiers.shift) => {
                 let text = self.commit_segments(context(surrounding_context), converter);
                 self.enter_latin(latin_char(*c, key.modifiers.shift), Some(text))
             }
@@ -642,7 +691,7 @@ impl Session {
                 let index = (*c as u8 - b'1') as usize;
                 self.pick_candidate_index(index, surrounding_context, converter)
             }
-            KeyCode::Char(c) if is_latin_trigger(*c, shift) => {
+            KeyCode::Char(c) if self.shift_latin && is_latin_trigger(*c, shift) => {
                 let text = self.commit_segments(context(surrounding_context), converter);
                 self.enter_latin(latin_char(*c, shift), Some(text))
             }
@@ -750,7 +799,10 @@ impl Session {
         &mut self,
         converter: &dyn Converter,
     ) -> Option<UiUpdate> {
-        if !self.auto_latin || self.auto_english == AutoEnglishMode::Off {
+        if !self.auto_latin
+            || !self.auto_return_to_japanese
+            || self.auto_english == AutoEnglishMode::Off
+        {
             return None;
         }
         // Only plain alphabetic words split back into Japanese; symbols or digits indicate
@@ -1203,7 +1255,7 @@ impl Session {
                 .collect();
             // Only learn from the list as the model sees it: clamping `chosen` would train the
             // online learner on a different candidate than the one the user committed.
-            if !candidates.is_empty() && chosen < candidates.len() {
+            if self.online_learning && !candidates.is_empty() && chosen < candidates.len() {
                 converter.learn(&context, &reading, &candidates, chosen);
             }
         }
@@ -1227,7 +1279,7 @@ impl Session {
             .collect();
         // `chosen >= trimmed.len()` covers both an empty list and a selection beyond the model's
         // candidate window (>= BERT_MAX_CANDIDATES): never substitute a different candidate.
-        if chosen >= trimmed.len() {
+        if !self.online_learning || chosen >= trimmed.len() {
             return;
         }
         converter.learn(surrounding_context, reading, &trimmed, chosen);

@@ -10,10 +10,15 @@
 
 #![deny(missing_debug_implementations)]
 
+pub mod config;
 pub mod endpoint;
 pub mod frame;
 pub mod types;
 
+pub use config::{
+    default_config_path, AutoEnglishConfig, NayutaConfig, CONFIG_PATH_ENV,
+    DEFAULT_INTRA_THREADS, DEFAULT_LIVE_CONVERSION_MS, MAX_INTRA_THREADS, MAX_LIVE_CONVERSION_MS,
+};
 pub use endpoint::{
     default_endpoint, endpoint_from_env_or_default, endpoint_parent_dir, env_endpoint, to_name,
     SOCKET_ENV,

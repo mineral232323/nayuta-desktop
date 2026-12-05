@@ -28,7 +28,7 @@ use std::time::Duration;
 use interprocess::local_socket::{ConnectOptions, Stream};
 use nayuta_proto::{
     default_endpoint, read_frame, to_name, write_frame, EngineStatus, FrameError, KeyEvent,
-    Request, Response, SessionId, UiUpdate, PROTOCOL_VERSION,
+    NayutaConfig, Request, Response, SessionId, UiUpdate, PROTOCOL_VERSION,
 };
 
 /// Environment variable pointing at the daemon binary used by `auto_spawn`.
@@ -438,6 +438,47 @@ impl NayutaClient {
     /// `Shutdown`; the daemon replies before exiting.
     pub fn shutdown(&mut self) -> Result<(), ClientError> {
         expect_ok(self.send(&Request::Shutdown)?)
+    }
+
+    /// `GetConfig`.
+    pub fn get_config(&mut self) -> Result<NayutaConfig, ClientError> {
+        match self.send(&Request::GetConfig)? {
+            Response::Config(config) => Ok(config),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected { expected: "Config" }),
+        }
+    }
+
+    /// `SetConfig`: persists to `config.toml` and applies immediately to active sessions.
+    pub fn set_config(&mut self, config: &NayutaConfig) -> Result<NayutaConfig, ClientError> {
+        match self.send(&Request::SetConfig(config.clone()))? {
+            Response::Config(saved) => Ok(saved),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected { expected: "Config" }),
+        }
+    }
+
+    /// `ResetLearning`.
+    pub fn reset_learning(&mut self) -> Result<(), ClientError> {
+        expect_ok(self.send(&Request::ResetLearning)?)
+    }
+
+    /// `EnglishWordsGet`: reads `<data_dir>/en_words.txt`.
+    pub fn english_words_get(&mut self) -> Result<String, ClientError> {
+        match self.send(&Request::EnglishWordsGet)? {
+            Response::EnglishWords(content) => Ok(content),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "EnglishWords",
+            }),
+        }
+    }
+
+    /// `EnglishWordsSet`: saves `<data_dir>/en_words.txt` and reloads the daemon's word list.
+    pub fn english_words_set(&mut self, content: &str) -> Result<(), ClientError> {
+        expect_ok(self.send(&Request::EnglishWordsSet {
+            content: content.to_string(),
+        })?)
     }
 }
 

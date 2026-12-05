@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::NayutaConfig;
+
 /// Version of the wire protocol. Sent in [`Request::Hello`].
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -140,6 +142,13 @@ pub enum Request {
     },
     UserDictList,
     Shutdown,
+    GetConfig,
+    SetConfig(NayutaConfig),
+    ResetLearning,
+    EnglishWordsGet,
+    EnglishWordsSet {
+        content: String,
+    },
 }
 
 /// Engine readiness, reported in every [`Response::Hello`].
@@ -312,4 +321,6 @@ pub enum Response {
     Error {
         message: String,
     },
+    Config(NayutaConfig),
+    EnglishWords(String),
 }

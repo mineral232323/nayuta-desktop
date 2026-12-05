@@ -23,15 +23,17 @@ use interprocess::local_socket::{
 };
 use nayuta_engine::{Converter, EngineConfig, NayutaEngine};
 use nayuta_proto::{
-    default_endpoint, endpoint_parent_dir, read_frame, to_name, write_frame, EngineStatus,
-    Request, Response, SessionId, PROTOCOL_VERSION,
+    default_config_path, default_endpoint, endpoint_parent_dir, read_frame, to_name, write_frame,
+    EngineStatus, NayutaConfig, Request, Response, SessionId, PROTOCOL_VERSION,
 };
 use nayuta_session::{
     auto_english_from_env, live_delay_from_env, AutoEnglishMode, NullConverter, Session,
 };
 
+pub mod config_store;
 mod signals;
 
+pub use config_store::{load_config_file, save_config_file};
 pub use signals::{install_signal_handlers, reset_signal_flag, stop_requested};
 
 /// Live-conversion delay used when neither the CLI nor `NAYUTA_LIVE_CONVERSION_MS` sets one.
@@ -58,6 +60,10 @@ pub struct DaemonConfig {
     pub intra_threads: Option<usize>,
     /// Lowercase auto-English behavior (`auto` | `candidates` | `off`).
     pub auto_english: AutoEnglishMode,
+    /// Path to `config.toml` used when persisting `SetConfig`.
+    pub config_path: PathBuf,
+    /// Full user config (when `None`, synthesized from `live_ms` / `auto_english` / `intra_threads`).
+    pub user_config: Option<NayutaConfig>,
 }
 
 impl Default for DaemonConfig {
@@ -69,6 +75,8 @@ impl Default for DaemonConfig {
             live_ms: live_delay_from_env(),
             intra_threads: None,
             auto_english: auto_english_from_env(),
+            config_path: default_config_path(),
+            user_config: None,
         }
     }
 }
@@ -80,6 +88,26 @@ impl DaemonConfig {
             socket: socket.into(),
             ..DaemonConfig::default()
         }
+    }
+
+    fn resolved_user_config(&self) -> NayutaConfig {
+        if let Some(cfg) = &self.user_config {
+            return cfg.clone().sanitized();
+        }
+        let mut cfg = NayutaConfig {
+            live_conversion: self.live_ms > 0,
+            live_conversion_ms: if self.live_ms > 0 {
+                self.live_ms
+            } else {
+                DEFAULT_LIVE_MS
+            },
+            auto_english: self.auto_english.into(),
+            ..NayutaConfig::default()
+        };
+        if let Some(threads) = self.intra_threads {
+            cfg.intra_threads = threads;
+        }
+        cfg.sanitized()
     }
 }
 
@@ -126,21 +154,48 @@ struct Shared {
     sessions: Mutex<HashMap<SessionId, Arc<Mutex<Session>>>>,
     next_session: AtomicU64,
     shutdown: AtomicBool,
-    live_ms: u32,
-    auto_english: AutoEnglishMode,
+    user_config: RwLock<NayutaConfig>,
+    config_path: PathBuf,
 }
 
 impl Shared {
-    fn new(live_ms: u32, auto_english: AutoEnglishMode) -> Self {
+    fn new(user_config: NayutaConfig, config_path: PathBuf) -> Self {
         Shared {
             engine: RwLock::new(None),
             status: AtomicU8::new(status_code(EngineStatus::Loading)),
             sessions: Mutex::new(HashMap::new()),
             next_session: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
-            live_ms,
-            auto_english,
+            user_config: RwLock::new(user_config),
+            config_path,
         }
+    }
+
+    fn current_config(&self) -> NayutaConfig {
+        self.user_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn apply_config(&self, config: NayutaConfig) -> io::Result<NayutaConfig> {
+        let sanitized = config.sanitized();
+        save_config_file(&self.config_path, &sanitized)?;
+        *self
+            .user_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sanitized.clone();
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for session in sessions.values() {
+            session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .apply_config(&sanitized);
+        }
+        Ok(sanitized)
     }
 
     fn engine_status(&self) -> EngineStatus {
@@ -235,7 +290,8 @@ impl Shared {
             Request::Status => (self.status_response(), false),
             Request::CreateSession => {
                 let session_id = self.next_session.fetch_add(1, Ordering::SeqCst);
-                let session = Session::with_options(self.live_ms, self.auto_english);
+                let cfg = self.current_config();
+                let session = Session::from_config(&cfg);
                 self.sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -363,6 +419,58 @@ impl Shared {
                 self.shutdown();
                 (Response::Ok, true)
             }
+            Request::GetConfig => (Response::Config(self.current_config()), false),
+            Request::SetConfig(new_config) => match self.apply_config(new_config.clone()) {
+                Ok(saved) => (Response::Config(saved), false),
+                Err(error) => (
+                    Response::Error {
+                        message: format!("failed to save config: {error}"),
+                    },
+                    false,
+                ),
+            },
+            Request::ResetLearning => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                match engine.reset_online_learning() {
+                    Ok(()) => (Response::Ok, false),
+                    Err(error) => (
+                        Response::Error {
+                            message: error.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
+            Request::EnglishWordsGet => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                match engine.read_user_english_words() {
+                    Ok(content) => (Response::EnglishWords(content), false),
+                    Err(error) => (
+                        Response::Error {
+                            message: error.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
+            Request::EnglishWordsSet { content } => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                match engine.write_user_english_words(content) {
+                    Ok(()) => (Response::Ok, false),
+                    Err(error) => (
+                        Response::Error {
+                            message: error.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
         }
     }
 }
@@ -431,8 +539,9 @@ impl DaemonServer {
             })?;
         tighten_socket_permissions(&config.socket);
 
-        let shared = Arc::new(Shared::new(config.live_ms, config.auto_english));
-        let loader = start_engine_load(&shared, &config);
+        let user_config = config.resolved_user_config();
+        let shared = Arc::new(Shared::new(user_config.clone(), config.config_path.clone()));
+        let loader = start_engine_load(&shared, &config, user_config.intra_threads);
         tracing::info!(socket = %config.socket, "nayuta-daemon listening");
         Ok(DaemonServer {
             shared,
@@ -539,7 +648,11 @@ impl DaemonHandle {
     }
 }
 
-fn start_engine_load(shared: &Arc<Shared>, config: &DaemonConfig) -> Option<JoinHandle<()>> {
+fn start_engine_load(
+    shared: &Arc<Shared>,
+    config: &DaemonConfig,
+    intra_threads: usize,
+) -> Option<JoinHandle<()>> {
     let loader = Arc::clone(shared);
     let config = config.clone();
     let spawned = std::thread::Builder::new()
@@ -548,7 +661,7 @@ fn start_engine_load(shared: &Arc<Shared>, config: &DaemonConfig) -> Option<Join
             let engine_config = EngineConfig {
                 assets_dir: config.assets.clone(),
                 data_dir: config.data.clone(),
-                intra_threads: config.intra_threads,
+                intra_threads: Some(config.intra_threads.unwrap_or(intra_threads)),
                 ..EngineConfig::default()
             };
             match NayutaEngine::open(engine_config) {

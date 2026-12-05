@@ -7,7 +7,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 use nayuta_client::{ClientConfig, NayutaClient};
 use nayuta_engine::{open_engine, Converter, NayutaEngine, Segment};
-use nayuta_proto::{EngineStatus, Response};
+use nayuta_proto::{default_config_path, AutoEnglishConfig, EngineStatus, Response};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
@@ -90,6 +90,20 @@ enum Command {
         #[arg(long, global = true)]
         socket: Option<PathBuf>,
     },
+    /// Inspect or update live daemon configuration (`config.toml`).
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+        /// Socket path (defaults to `NAYUTA_SOCKET_PATH` or the per-user desktop path).
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+    },
+    /// Reset the daemon's online-learning weights.
+    ResetLearning {
+        /// Socket path (defaults to `NAYUTA_SOCKET_PATH` or the per-user desktop path).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Batch-convert a JSONL/plain-text input and report p50/p95 latency.
     Parity {
         /// Input file: JSONL `{"reading": "...", "context": "..."}` or one reading per line.
@@ -125,6 +139,26 @@ enum UserDictAction {
     },
     /// List every user dictionary entry.
     List,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Print the current daemon configuration.
+    Show {
+        /// Emit JSON instead of key-value text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the default `config.toml` path.
+    Path,
+    /// Update one configuration key and persist to `config.toml`.
+    Set {
+        /// Key (`live_conversion`, `live_conversion_ms`, `shift_latin`, `auto_english`,
+        /// `auto_return_to_japanese`, `online_learning`, `intra_threads`).
+        key: String,
+        /// New value.
+        value: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -498,6 +532,86 @@ fn cmd_user_dict(action: UserDictAction, socket: Option<PathBuf>) -> Result<(), 
     Ok(())
 }
 
+fn parse_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
+        _ => Err(format!("invalid boolean `{raw}` (expected true|false)")),
+    }
+}
+
+fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), String> {
+    match action {
+        ConfigAction::Path => {
+            println!("{}", default_config_path().display());
+            Ok(())
+        }
+        ConfigAction::Show { json } => {
+            let mut client = daemon_client(socket)?;
+            let cfg = client.get_config().map_err(|e| e.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("config_path:             {}", default_config_path().display());
+                println!("live_conversion:         {}", cfg.live_conversion);
+                println!("live_conversion_ms:      {}", cfg.live_conversion_ms);
+                println!("shift_latin:             {}", cfg.shift_latin);
+                println!("auto_english:            {}", cfg.auto_english.as_str());
+                println!("auto_return_to_japanese: {}", cfg.auto_return_to_japanese);
+                println!("online_learning:         {}", cfg.online_learning);
+                println!("intra_threads:           {}", cfg.intra_threads);
+            }
+            Ok(())
+        }
+        ConfigAction::Set { key, value } => {
+            let mut client = daemon_client(socket)?;
+            let mut cfg = client.get_config().map_err(|e| e.to_string())?;
+            match key.as_str() {
+                "live_conversion" => cfg.live_conversion = parse_bool(&value)?,
+                "live_conversion_ms" => {
+                    cfg.live_conversion_ms = value
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid integer `{value}`"))?;
+                }
+                "shift_latin" => cfg.shift_latin = parse_bool(&value)?,
+                "auto_english" => {
+                    cfg.auto_english = AutoEnglishConfig::parse(&value).ok_or_else(|| {
+                        format!("invalid auto_english `{value}` (expected auto|candidates|off)")
+                    })?;
+                }
+                "auto_return_to_japanese" => cfg.auto_return_to_japanese = parse_bool(&value)?,
+                "online_learning" => cfg.online_learning = parse_bool(&value)?,
+                "intra_threads" => {
+                    cfg.intra_threads = value
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid integer `{value}`"))?;
+                }
+                other => {
+                    return Err(format!("unknown config key `{other}`"));
+                }
+            }
+            let saved = client.set_config(&cfg).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+    }
+}
+
+fn cmd_reset_learning(socket: Option<PathBuf>) -> Result<(), String> {
+    let mut client = daemon_client(socket)?;
+    client.reset_learning().map_err(|e| e.to_string())?;
+    println!("online learning weights reset");
+    Ok(())
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -532,6 +646,8 @@ fn main() {
         } => cmd_repl(assets, data, context),
         Command::DaemonStatus { socket, json } => cmd_daemon_status(socket, json),
         Command::UserDict { action, socket } => cmd_user_dict(action, socket),
+        Command::Config { action, socket } => cmd_config(action, socket),
+        Command::ResetLearning { socket } => cmd_reset_learning(socket),
         Command::Parity {
             input,
             assets,

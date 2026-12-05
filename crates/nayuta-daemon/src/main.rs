@@ -4,9 +4,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use nayuta_daemon::{install_signal_handlers, DaemonConfig, DaemonError, DaemonServer};
-use nayuta_proto::default_endpoint;
-use nayuta_session::AutoEnglishMode;
+use nayuta_daemon::{
+    install_signal_handlers, load_config_file, DaemonConfig, DaemonError, DaemonServer,
+};
+use nayuta_proto::{default_config_path, default_endpoint, AutoEnglishConfig};
+use nayuta_session::{AUTO_ENGLISH_ENV, LIVE_DELAY_ENV};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -22,6 +24,9 @@ struct Cli {
     /// per-user desktop path.
     #[arg(long, value_name = "PATH")]
     socket: Option<String>,
+    /// Path to `config.toml` (defaults to `$NAYUTA_CONFIG_PATH` or `~/.config/nayuta/config.toml`).
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
     /// Assets directory containing `dict/` and `model/`.
     #[arg(long, value_name = "DIR")]
     assets: Option<PathBuf>,
@@ -42,26 +47,65 @@ struct Cli {
 fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
-    let defaults = DaemonConfig::default();
-    let auto_english = match cli.auto_english.as_deref() {
-        Some(raw) => match AutoEnglishMode::parse(raw) {
-            Some(mode) => mode,
+    let config_path = cli.config.unwrap_or_else(default_config_path);
+    let mut user_config = load_config_file(&config_path);
+
+    // Environment overrides (over config.toml, under CLI flags).
+    if let Ok(raw) = std::env::var(LIVE_DELAY_ENV) {
+        if let Ok(ms) = raw.trim().parse::<u32>() {
+            user_config.live_conversion = ms > 0;
+            if ms > 0 {
+                user_config.live_conversion_ms = ms;
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var(AUTO_ENGLISH_ENV) {
+        if let Some(mode) = AutoEnglishConfig::parse(&raw) {
+            user_config.auto_english = mode;
+        }
+    }
+    if let Ok(raw) = std::env::var("NAYUTA_INTRA_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 {
+                user_config.intra_threads = n;
+            }
+        }
+    }
+
+    // Explicit CLI flag overrides.
+    if let Some(ms) = cli.live_ms {
+        user_config.live_conversion = ms > 0;
+        if ms > 0 {
+            user_config.live_conversion_ms = ms;
+        }
+    }
+    if let Some(raw) = cli.auto_english.as_deref() {
+        match AutoEnglishConfig::parse(raw) {
+            Some(mode) => user_config.auto_english = mode,
             None => {
                 eprintln!(
                     "nayuta-daemon: invalid --auto-english value `{raw}` (expected auto|candidates|off)"
                 );
                 return ExitCode::FAILURE;
             }
-        },
-        None => defaults.auto_english,
-    };
+        }
+    }
+    if let Some(threads) = cli.intra_threads {
+        if threads > 0 {
+            user_config.intra_threads = threads;
+        }
+    }
+    let user_config = user_config.sanitized();
+
     let config = DaemonConfig {
         socket: cli.socket.unwrap_or_else(default_endpoint),
         assets: cli.assets,
         data: cli.data,
-        live_ms: cli.live_ms.unwrap_or(defaults.live_ms),
-        intra_threads: cli.intra_threads,
-        auto_english,
+        live_ms: user_config.effective_live_delay_ms(),
+        intra_threads: Some(user_config.intra_threads),
+        auto_english: user_config.auto_english.into(),
+        config_path,
+        user_config: Some(user_config),
     };
 
     let server = match DaemonServer::bind(config) {

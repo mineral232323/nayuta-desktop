@@ -1,0 +1,257 @@
+//! `nayuta-settings`: non-resident Tauri v2 settings app for Nayuta desktop IME.
+//!
+//! Launches on demand, talks to `nayuta-daemon` over `nayuta-client` (falling back to direct
+//! `config.toml` read/write when the daemon is offline), and exits completely as soon as the
+//! window closes (zero resident memory).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use nayuta_client::{ClientConfig, NayutaClient};
+use nayuta_proto::{default_config_path, default_endpoint, EngineStatus, NayutaConfig, Response};
+use serde::Serialize;
+
+const CONFIG_HEADER: &str = "# Nayuta desktop IME configuration\n\
+# Edited automatically by nayuta-settings / nayuta-cli, or edit by hand.\n\n";
+
+#[derive(Debug, Serialize)]
+struct StatusPayload {
+    engine_status: String,
+    has_scorer: bool,
+    has_refiner: bool,
+    online_updates: u64,
+    user_dict_entries: usize,
+    daemon_pid: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct DictEntry {
+    reading: String,
+    surface: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AppStatePayload {
+    daemon_connected: bool,
+    daemon_error: Option<String>,
+    endpoint: String,
+    config_path: String,
+    status: Option<StatusPayload>,
+    config: NayutaConfig,
+    user_dict: Vec<DictEntry>,
+    english_words: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SaveConfigResult {
+    config: NayutaConfig,
+    daemon_connected: bool,
+}
+
+fn engine_status_label(status: EngineStatus) -> &'static str {
+    match status {
+        EngineStatus::Loading => "loading",
+        EngineStatus::Ready => "ready",
+        EngineStatus::Degraded => "degraded",
+        EngineStatus::Failed => "failed",
+    }
+}
+
+fn connect_daemon() -> Result<NayutaClient, String> {
+    let config = ClientConfig {
+        client_name: "nayuta-settings".to_string(),
+        auto_spawn: true,
+        timeout: Duration::from_secs(2),
+        ..ClientConfig::default()
+    };
+    NayutaClient::connect_or_spawn(config).map_err(|e| e.to_string())
+}
+
+fn load_config_offline(path: &Path) -> NayutaConfig {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return NayutaConfig::default();
+    };
+    toml::from_str::<NayutaConfig>(&text)
+        .map(NayutaConfig::sanitized)
+        .unwrap_or_default()
+}
+
+fn save_config_offline(path: &Path, config: &NayutaConfig) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let body = toml::to_string_pretty(config)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let content = format!("{CONFIG_HEADER}{body}");
+    let tmp = path.with_file_name(format!(".config.toml.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn map_entries(entries: Vec<(String, String)>) -> Vec<DictEntry> {
+    entries
+        .into_iter()
+        .map(|(reading, surface)| DictEntry { reading, surface })
+        .collect()
+}
+
+#[tauri::command]
+fn get_state() -> Result<AppStatePayload, String> {
+    let config_path = default_config_path();
+    let endpoint = default_endpoint();
+
+    match connect_daemon() {
+        Ok(mut client) => {
+            let hello = client.hello_info();
+            let status = client.status().ok().map(|s| StatusPayload {
+                engine_status: engine_status_label(s.engine_status).to_string(),
+                has_scorer: s.has_scorer,
+                has_refiner: s.has_refiner,
+                online_updates: s.online_updates,
+                user_dict_entries: s.user_dict_entries,
+                daemon_pid: hello.daemon_pid,
+            });
+            let config = client
+                .get_config()
+                .unwrap_or_else(|_| load_config_offline(&config_path));
+            let user_dict = client
+                .user_dict_list()
+                .map(map_entries)
+                .unwrap_or_default();
+            let english_words = client.english_words_get().unwrap_or_default();
+
+            Ok(AppStatePayload {
+                daemon_connected: true,
+                daemon_error: None,
+                endpoint,
+                config_path: config_path.display().to_string(),
+                status,
+                config,
+                user_dict,
+                english_words,
+            })
+        }
+        Err(err) => Ok(AppStatePayload {
+            daemon_connected: false,
+            daemon_error: Some(err),
+            endpoint,
+            config_path: config_path.display().to_string(),
+            status: None,
+            config: load_config_offline(&config_path),
+            user_dict: Vec::new(),
+            english_words: String::new(),
+        }),
+    }
+}
+
+#[tauri::command]
+fn save_config(config: NayutaConfig) -> Result<SaveConfigResult, String> {
+    let sanitized = config.sanitized();
+    match connect_daemon() {
+        Ok(mut client) => {
+            let saved = client.set_config(&sanitized).map_err(|e| e.to_string())?;
+            Ok(SaveConfigResult {
+                config: saved,
+                daemon_connected: true,
+            })
+        }
+        Err(_) => {
+            let path = default_config_path();
+            save_config_offline(&path, &sanitized)
+                .map_err(|e| format!("config.toml の保存に失敗しました: {e}"))?;
+            Ok(SaveConfigResult {
+                config: sanitized,
+                daemon_connected: false,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+fn user_dict_add(reading: String, surface: String) -> Result<Vec<DictEntry>, String> {
+    let reading = reading.trim();
+    let surface = surface.trim();
+    if reading.is_empty() || surface.is_empty() {
+        return Err("読みと単語の両方を入力してください".to_string());
+    }
+    let mut client = connect_daemon()?;
+    match client
+        .user_dict_add(reading, surface)
+        .map_err(|e| e.to_string())?
+    {
+        Response::Ok => {}
+        Response::Error { message } => return Err(message),
+        other => return Err(format!("予期しない応答: {other:?}")),
+    }
+    client
+        .user_dict_list()
+        .map(map_entries)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn user_dict_remove(reading: String, surface: String) -> Result<Vec<DictEntry>, String> {
+    let mut client = connect_daemon()?;
+    match client
+        .user_dict_remove(&reading, &surface)
+        .map_err(|e| e.to_string())?
+    {
+        Response::Ok => {}
+        Response::Error { message } => return Err(message),
+        other => return Err(format!("予期しない応答: {other:?}")),
+    }
+    client
+        .user_dict_list()
+        .map(map_entries)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_english_words(content: String) -> Result<(), String> {
+    let mut client = connect_daemon()?;
+    client
+        .english_words_set(&content)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reset_learning() -> Result<(), String> {
+    let mut client = connect_daemon()?;
+    client.reset_learning().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restart_daemon() -> Result<(), String> {
+    if let Ok(mut client) = NayutaClient::connect(ClientConfig {
+        client_name: "nayuta-settings".to_string(),
+        auto_spawn: false,
+        timeout: Duration::from_secs(1),
+        ..ClientConfig::default()
+    }) {
+        let _ = client.shutdown();
+    }
+    // Brief pause so the old daemon removes its socket before auto-spawning a fresh one.
+    std::thread::sleep(Duration::from_millis(120));
+    connect_daemon().map(|_| ())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            save_config,
+            user_dict_add,
+            user_dict_remove,
+            save_english_words,
+            reset_learning,
+            restart_daemon,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running nayuta-settings");
+}
