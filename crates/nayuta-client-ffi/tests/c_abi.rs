@@ -125,6 +125,10 @@ fn take_down(handle: DaemonHandle) {
 
 #[test]
 fn c_abi_round_trip_and_clean_free() {
+    let Some(assets) = assets_dir() else {
+        eprintln!("skipping: assets not available");
+        return;
+    };
     let _guard = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ffi.sock");
@@ -134,7 +138,7 @@ fn c_abi_round_trip_and_clean_free() {
 
     let handle = DaemonServer::bind(DaemonConfig {
         socket: socket.to_string_lossy().into_owned(),
-        assets: assets_dir(),
+        assets: Some(assets),
         data: Some(data),
         live_ms: 500,
         intra_threads: Some(1),
