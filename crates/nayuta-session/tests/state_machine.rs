@@ -997,3 +997,57 @@ fn auto_return_does_not_split_explicit_shift_latin_inflections_or_identifiers() 
     assert_eq!(session.state(), SessionState::LatinComposing);
     assert_eq!(session.reading(), "rustHubno");
 }
+
+#[test]
+fn backspace_reabsorbs_leaked_romaji_consonant_for_continuation() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    // Exact repro: "taipk" -> Backspace -> "ingu" => "たいぴんぐ" (not "たいpいんぐ").
+    type_text(&mut session, "taipk", &converter, READY);
+    assert_eq!(session.reading(), "たいp");
+    assert_eq!(session.pending_romaji(), "k");
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert_eq!(span_texts(&u), vec!["たいp"]);
+    assert_eq!(session.reading(), "たい");
+    assert_eq!(session.pending_romaji(), "p");
+    type_text(&mut session, "ingu", &converter, READY);
+    assert_eq!(session.reading(), "たいぴんぐ");
+    assert_eq!(session.pending_romaji(), "");
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Multi-char leaked prefix ("taishk" -> Backspace -> "i" => "たいし").
+    type_text(&mut session, "taishk", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert_eq!(session.reading(), "たい");
+    assert_eq!(session.pending_romaji(), "sh");
+    type_text(&mut session, "i", &converter, READY);
+    assert_eq!(session.reading(), "たいし");
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Non-prefix leaked char deleted from reading ("taipq" -> Backspace -> "ingu" => "たいぴんぐ").
+    type_text(&mut session, "taipq", &converter, READY);
+    assert_eq!(session.pending_romaji(), "");
+    send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert_eq!(session.reading(), "たい");
+    assert_eq!(session.pending_romaji(), "p");
+    type_text(&mut session, "ingu", &converter, READY);
+    assert_eq!(session.reading(), "たいぴんぐ");
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Chained typos ("taipkz" -> 2x Backspace -> "ingu" => "たいぴんぐ").
+    type_text(&mut session, "taipkz", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    type_text(&mut session, "ingu", &converter, READY);
+    assert_eq!(session.reading(), "たいぴんぐ");
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Deleting the sole pending consonant returns cleanly to Idle.
+    type_text(&mut session, "p", &converter, READY);
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert!(u.handled);
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(session.reading(), "");
+    assert_eq!(session.pending_romaji(), "");
+}

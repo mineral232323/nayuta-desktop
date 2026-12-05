@@ -134,6 +134,12 @@ fn is_table_prefix(s: &str) -> bool {
     prefix_set().contains(s)
 }
 
+fn is_reabsorbable_prefix(s: &str) -> bool {
+    // Only strict romaji prefixes that could have leaked into `reading` (not complete single-char
+    // entries like `"a"`, and not `"nn"` which renders as `"ん"`).
+    s != "nn" && is_table_prefix(s) && !kana_table().contains_key(s)
+}
+
 /// Pending (unconverted) romaji buffer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RomajiState {
@@ -281,6 +287,34 @@ impl RomajiState {
         }
         self.pending.pop();
         true
+    }
+
+    /// When the pending buffer is empty (for instance right after Backspace deleted an unintended
+    /// consonant), pulls back the longest trailing ASCII romaji prefix stranded in `reading` so
+    /// subsequent keystrokes combine with it naturally (`"たいp"` + `'i'` → `"たいぴ"`).
+    pub fn reabsorb_suffix(&mut self, reading: &mut String) {
+        if !self.pending.is_empty() || reading.is_empty() {
+            return;
+        }
+        let bytes = reading.as_bytes();
+        let mut ascii_start = bytes.len();
+        while ascii_start > 0 && bytes[ascii_start - 1].is_ascii_lowercase() {
+            ascii_start -= 1;
+        }
+        let ascii_tail = &reading[ascii_start..];
+        if ascii_tail.is_empty() {
+            return;
+        }
+        // Maximum table key length is 4, so the longest strict prefix is 3 chars (`tch`, `lts`, …).
+        let max_len = ascii_tail.len().min(3);
+        for len in (1..=max_len).rev() {
+            let candidate = &ascii_tail[ascii_tail.len() - len..];
+            if is_reabsorbable_prefix(candidate) {
+                self.pending.push_str(candidate);
+                reading.truncate(reading.len() - len);
+                return;
+            }
+        }
     }
 
     /// The raw pending romaji.

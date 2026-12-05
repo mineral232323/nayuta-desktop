@@ -512,13 +512,19 @@ impl Session {
                     for _ in 0..removed {
                         self.raw_romaji.pop();
                     }
+                    self.romaji.reabsorb_suffix(&mut self.reading);
+                    if self.reading.is_empty() && self.romaji.is_empty() {
+                        self.reset_state();
+                        return self.empty_ui(true);
+                    }
                     return self.composing_ui(true);
                 }
                 if self.reading.pop().is_some() {
                     // Once an already-converted kana is deleted, stop tracking raw romaji for this
                     // composition so auto-English never mismatches the edited text.
                     self.raw_romaji.clear();
-                    if self.reading.is_empty() {
+                    self.romaji.reabsorb_suffix(&mut self.reading);
+                    if self.reading.is_empty() && self.romaji.is_empty() {
                         self.reset_state();
                         return self.empty_ui(true);
                     }
