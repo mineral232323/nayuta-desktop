@@ -585,6 +585,7 @@ impl Session {
                 self.reset_state();
                 self.empty_ui(true)
             }
+            KeyCode::Enter if key.modifiers.shift => self.commit_reading_as_hiragana(),
             KeyCode::Enter => {
                 self.absorb_pending_romaji();
                 let text = std::mem::take(&mut self.reading);
@@ -595,6 +596,7 @@ impl Session {
                 self.reset_state();
                 self.commit_ui(text, true)
             }
+            KeyCode::Muhenkan => self.composing_ui(true).live_after(None),
             KeyCode::F6 => self.commit_reading_as_hiragana(),
             KeyCode::F7 => self.commit_reading_as_katakana(),
             KeyCode::F9 => self.commit_raw_ascii(true),
@@ -645,6 +647,7 @@ impl Session {
                 text.push(*c);
                 self.commit_ui(text, true)
             }
+            KeyCode::Enter if key.modifiers.shift => self.commit_reading_as_hiragana(),
             KeyCode::Enter => {
                 let text = self.commit_segments(context(surrounding_context), converter);
                 self.commit_ui(text, true)
@@ -661,12 +664,14 @@ impl Session {
                     .unwrap_or(0);
                 self.current_ui(true)
             }
-            KeyCode::Escape | KeyCode::Backspace => {
+            KeyCode::Escape | KeyCode::Backspace | KeyCode::Muhenkan => {
                 self.state = SessionState::Composing;
                 self.segments.clear();
                 self.selected.clear();
                 self.focused = 0;
-                self.composing_ui(true)
+                // Do not re-arm live conversion after an explicit cancel so the user can commit
+                // the hiragana reading with Enter without fighting the timer.
+                self.composing_ui(true).live_after(None)
             }
             KeyCode::F6 => self.commit_reading_as_hiragana(),
             KeyCode::F7 => self.commit_reading_as_katakana(),
@@ -743,16 +748,17 @@ impl Session {
                 self.jump_ambiguous(true);
                 self.segment_ui(true)
             }
+            KeyCode::Enter if shift => self.commit_reading_as_hiragana(),
             KeyCode::Enter => {
                 let text = self.commit_segments(context(surrounding_context), converter);
                 self.commit_ui(text, true)
             }
-            KeyCode::Escape | KeyCode::Backspace => {
+            KeyCode::Escape | KeyCode::Backspace | KeyCode::Muhenkan => {
                 self.state = SessionState::Composing;
                 self.segments.clear();
                 self.selected.clear();
                 self.focused = 0;
-                self.composing_ui(true)
+                self.composing_ui(true).live_after(None)
             }
             KeyCode::F6 => self.commit_reading_as_hiragana(),
             KeyCode::F7 => self.commit_reading_as_katakana(),

@@ -1051,3 +1051,42 @@ fn backspace_reabsorbs_leaked_romaji_consonant_for_continuation() {
     assert_eq!(session.reading(), "");
     assert_eq!(session.pending_romaji(), "");
 }
+
+#[test]
+fn escape_and_shift_enter_let_user_commit_hiragana_after_live_conversion() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string(), "きょう".to_string()], false)],
+    );
+    let mut session = session();
+
+    // Esc cancels live conversion back to hiragana WITHOUT re-arming the live timer.
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+    let canceled = send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(span_texts(&canceled), vec!["きょう"]);
+    assert_eq!(canceled.live_convert_after_ms, None);
+    let commit = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(commit.commit_text.as_deref(), Some("きょう"));
+    assert!(converter.learned().is_empty());
+
+    // Muhenkan also cancels live conversion without re-arming the live timer.
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), &converter, READY);
+    let muhenkan = send(&mut session, KeyEvent::plain(KeyCode::Muhenkan), &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(span_texts(&muhenkan), vec!["きょう"]);
+    assert_eq!(muhenkan.live_convert_after_ms, None);
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Shift+Enter commits hiragana in one keystroke even from LiveConverted.
+    type_text(&mut session, "kyou", &converter, READY);
+    session.trigger_live_convert(Some(""), &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+    let direct = send_with_shift(&mut session, KeyCode::Enter, true, &converter);
+    assert_eq!(direct.commit_text.as_deref(), Some("きょう"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert!(converter.learned().is_empty());
+}
