@@ -91,6 +91,7 @@ fn daemon_binds_immediately_and_reports_loading_then_ready() {
         started.elapsed() < Duration::from_secs(5),
         "bind must not wait for the engine"
     );
+    #[cfg(unix)]
     assert!(fixture.socket.exists(), "socket is bound before loading");
 
     let mut client = client(&fixture);
@@ -310,18 +311,31 @@ fn client_auto_spawns_the_daemon_binary() {
     .expect("daemon should be spawned and answer Hello");
 
     assert!(client.status().is_ok());
+    #[cfg(unix)]
     assert!(fixture.socket.exists());
     client.shutdown().unwrap();
 
     // The daemon must disappear on its own.
+    let endpoint = fixture.socket.to_string_lossy().into_owned();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if !fixture.socket.exists() {
+        #[cfg(unix)]
+        let gone = !fixture.socket.exists();
+        #[cfg(not(unix))]
+        let gone = NayutaClient::connect(ClientConfig {
+            endpoint: endpoint.clone(),
+            auto_spawn: false,
+            timeout: Duration::from_millis(100),
+            ..ClientConfig::default()
+        })
+        .is_err();
+        if gone {
             break;
         }
         assert!(Instant::now() < deadline, "spawned daemon did not shut down");
         std::thread::sleep(Duration::from_millis(50));
     }
+    let _ = endpoint;
 }
 
 #[cfg(unix)]
