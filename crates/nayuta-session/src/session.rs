@@ -22,13 +22,15 @@ pub const DEFAULT_PAGE_SIZE: usize = 9;
 /// Environment variable overriding [`DEFAULT_LIVE_DELAY_MS`].
 pub const LIVE_DELAY_ENV: &str = "NAYUTA_LIVE_CONVERSION_MS";
 
-/// Which of the four input states the session is in.
+/// Which of the input states the session is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
     /// Nothing typed.
     Idle,
     /// Reading (hiragana) is being typed.
     Composing,
+    /// Temporary Latin/English mode triggered by Shift+letter; returns to Japanese on commit.
+    LatinComposing,
     /// Live conversion result shown, no candidate window.
     LiveConverted,
     /// Per-segment conversion with a candidate window.
@@ -135,6 +137,16 @@ fn hiragana_to_katakana(text: &str) -> String {
         .collect()
 }
 
+fn ascii_to_fullwidth(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            ' ' => '\u{3000}',
+            _ => c,
+        })
+        .collect()
+}
+
 impl Session {
     /// A session using `NAYUTA_LIVE_CONVERSION_MS` (default [DEFAULT_LIVE_DELAY_MS]).
     pub fn new() -> Self {
@@ -209,6 +221,7 @@ impl Session {
             SessionState::Composing => {
                 self.key_composing(key, surrounding_context, converter, engine_status)
             }
+            SessionState::LatinComposing => self.key_latin(key),
             SessionState::LiveConverted => {
                 self.key_live(key, surrounding_context, converter, engine_status)
             }
@@ -270,7 +283,7 @@ impl Session {
         converter: &dyn Converter,
     ) -> UiUpdate {
         match self.state {
-            SessionState::Idle => self.empty_ui(false),
+            SessionState::Idle | SessionState::LatinComposing => self.current_ui(false),
             SessionState::SegmentConverting => {
                 self.pick_candidate_index(index, surrounding_context, converter)
             }
@@ -312,6 +325,9 @@ impl Session {
             return UiUpdate::passthrough();
         }
         match &key.code {
+            KeyCode::Char(c) if is_latin_trigger(*c, key.modifiers.shift) => {
+                self.enter_latin(latin_char(*c, key.modifiers.shift), None)
+            }
             KeyCode::Char(c) if is_typing_char(*c, key) => {
                 self.state = SessionState::Composing;
                 self.reading.clear();
@@ -320,6 +336,64 @@ impl Session {
             }
             _ => UiUpdate::passthrough(),
         }
+    }
+
+    fn key_latin(&mut self, key: &KeyEvent) -> UiUpdate {
+        if key.modifiers.has_command() {
+            return self.latin_ui(false);
+        }
+        match &key.code {
+            KeyCode::Char(c) if is_latin_char(*c) => {
+                self.reading.push(latin_char(*c, key.modifiers.shift));
+                self.latin_ui(true)
+            }
+            KeyCode::Backspace => {
+                self.reading.pop();
+                if self.reading.is_empty() {
+                    self.reset_state();
+                    return self.empty_ui(true);
+                }
+                self.latin_ui(true)
+            }
+            KeyCode::Escape => {
+                self.reset_state();
+                self.empty_ui(true)
+            }
+            KeyCode::Enter | KeyCode::F10 => {
+                let text = std::mem::take(&mut self.reading);
+                self.reset_state();
+                if text.is_empty() {
+                    return self.empty_ui(false);
+                }
+                self.commit_ui(text, true)
+            }
+            KeyCode::Space => {
+                let mut text = std::mem::take(&mut self.reading);
+                self.reset_state();
+                text.push(' ');
+                self.commit_ui(text, true)
+            }
+            KeyCode::F9 => {
+                let text = ascii_to_fullwidth(&std::mem::take(&mut self.reading));
+                self.reset_state();
+                if text.is_empty() {
+                    return self.empty_ui(false);
+                }
+                self.commit_ui(text, true)
+            }
+            _ => self.latin_ui(false),
+        }
+    }
+
+    fn enter_latin(&mut self, first: char, committed_prefix: Option<String>) -> UiUpdate {
+        self.reset_state();
+        self.state = SessionState::LatinComposing;
+        self.reading.push(first);
+        let mut update = self.latin_ui(true);
+        if let Some(prefix) = committed_prefix.filter(|s| !s.is_empty()) {
+            update.commit_text = Some(prefix);
+        }
+        update
     }
 
     fn key_composing(
@@ -333,9 +407,23 @@ impl Session {
             return self.composing_ui(false);
         }
         match &key.code {
+            KeyCode::Char(c) if is_latin_trigger(*c, key.modifiers.shift) => {
+                self.absorb_pending_romaji();
+                let prev = std::mem::take(&mut self.reading);
+                self.enter_latin(latin_char(*c, key.modifiers.shift), Some(prev))
+            }
             KeyCode::Char(c) if is_typing_char(*c, key) => {
                 self.begin_typing(*c);
                 self.composing_ui(true)
+            }
+            KeyCode::Char(c) if c.is_ascii_graphic() => {
+                // Commit the pending Japanese reading followed by the literal ASCII char (e.g.
+                // digits or symbols) so text order never scrambles.
+                self.absorb_pending_romaji();
+                let mut text = std::mem::take(&mut self.reading);
+                text.push(*c);
+                self.reset_state();
+                self.commit_ui(text, true)
             }
             KeyCode::Backspace => {
                 if self.romaji.backspace() {
@@ -389,6 +477,10 @@ impl Session {
             return self.current_ui(false);
         }
         match &key.code {
+            KeyCode::Char(c) if is_latin_trigger(*c, key.modifiers.shift) => {
+                let text = self.commit_segments(context(surrounding_context), converter);
+                self.enter_latin(latin_char(*c, key.modifiers.shift), Some(text))
+            }
             KeyCode::Char(c) if is_typing_char(*c, key) => {
                 // Typing through a live conversion returns to Composing without committing.
                 self.state = SessionState::Composing;
@@ -397,6 +489,11 @@ impl Session {
                 self.focused = 0;
                 self.begin_typing(*c);
                 self.composing_ui(true)
+            }
+            KeyCode::Char(c) if c.is_ascii_graphic() => {
+                let mut text = self.commit_segments(context(surrounding_context), converter);
+                text.push(*c);
+                self.commit_ui(text, true)
             }
             KeyCode::Enter => {
                 let text = self.commit_segments(context(surrounding_context), converter);
@@ -442,6 +539,10 @@ impl Session {
                 let index = (*c as u8 - b'1') as usize;
                 self.pick_candidate_index(index, surrounding_context, converter)
             }
+            KeyCode::Char(c) if is_latin_trigger(*c, shift) => {
+                let text = self.commit_segments(context(surrounding_context), converter);
+                self.enter_latin(latin_char(*c, shift), Some(text))
+            }
             KeyCode::Char(c) if is_typing_char_for_typing(*c, shift) => {
                 // Commit (and learn) the current sentence, then start a fresh composing buffer.
                 let text = self.commit_segments(context(surrounding_context), converter);
@@ -450,6 +551,11 @@ impl Session {
                 let mut update = self.composing_ui(true);
                 update.commit_text = Some(text);
                 update
+            }
+            KeyCode::Char(c) if c.is_ascii_graphic() => {
+                let mut text = self.commit_segments(context(surrounding_context), converter);
+                text.push(*c);
+                self.commit_ui(text, true)
             }
             KeyCode::Space | KeyCode::Down | KeyCode::PageDown => {
                 self.cycle_candidate(true);
@@ -854,9 +960,22 @@ impl Session {
         match self.state {
             SessionState::Idle => self.empty_ui(handled),
             SessionState::Composing => self.composing_ui(handled),
+            SessionState::LatinComposing => self.latin_ui(handled),
             SessionState::LiveConverted => self.segments_ui(handled, None),
             SessionState::SegmentConverting => self.segment_ui(handled),
         }
+    }
+
+    fn latin_ui(&self, handled: bool) -> UiUpdate {
+        let mut update = UiUpdate::passthrough().handled(handled);
+        if !self.reading.is_empty() {
+            update.preedit = vec![PreeditSpan {
+                text: self.reading.clone(),
+                style: PreeditStyle::Underline,
+            }];
+        }
+        update.live_convert_after_ms = None;
+        update
     }
 
     fn empty_ui(&self, handled: bool) -> UiUpdate {
@@ -930,6 +1049,25 @@ pub fn live_delay_from_env() -> u32 {
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_LIVE_DELAY_MS)
+}
+
+/// Whether `c` should enter temporary Latin/English input mode (Shift + ASCII letter).
+fn is_latin_trigger(c: char, shift: bool) -> bool {
+    c.is_ascii_uppercase() || (shift && c.is_ascii_alphabetic())
+}
+
+/// Whether `c` is accepted while inside `LatinComposing` (printable ASCII letters, digits, symbols).
+fn is_latin_char(c: char) -> bool {
+    c.is_ascii_graphic()
+}
+
+/// Applies Shift to an ASCII letter while leaving digits/symbols untouched.
+fn latin_char(c: char, shift: bool) -> char {
+    if shift && c.is_ascii_lowercase() {
+        c.to_ascii_uppercase()
+    } else {
+        c
+    }
 }
 
 /// Whether `c` should be appended to the reading.

@@ -524,11 +524,10 @@ fn command_modifiers_pass_through() {
 }
 
 #[test]
-fn idle_state_passes_uppercase_digits_and_navigation_through() {
+fn idle_state_passes_digits_and_navigation_through() {
     let converter = MockConverter::default();
     let mut session = session();
     for key in [
-        KeyCode::Char('A'),
         KeyCode::Char('1'),
         KeyCode::Space,
         KeyCode::Enter,
@@ -541,6 +540,104 @@ fn idle_state_passes_uppercase_digits_and_navigation_through() {
         assert!(update.preedit.is_empty());
     }
     assert_eq!(session.state(), SessionState::Idle);
+}
+
+#[test]
+fn shift_letter_enters_temporary_latin_mode_and_returns_to_japanese() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    // Shift+R enters LatinComposing without arming the live-conversion timer.
+    let update = send_with_shift(&mut session, KeyCode::Char('R'), true, &converter);
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    assert_eq!(span_texts(&update), vec!["R"]);
+    assert_eq!(update.live_convert_after_ms, None);
+    assert!(update.handled);
+
+    // Subsequent lowercase, uppercase, digits, and symbols stay verbatim ASCII.
+    for (ch, shift) in [
+        ('u', false),
+        ('s', false),
+        ('t', false),
+        ('-', false),
+        ('1', false),
+        ('.', false),
+        ('0', false),
+    ] {
+        let u = send_with_shift(&mut session, KeyCode::Char(ch), shift, &converter);
+        assert!(u.handled);
+        assert_eq!(u.live_convert_after_ms, None);
+    }
+    assert_eq!(session.reading(), "Rust-1.0");
+
+    // Enter commits verbatim and returns to Japanese mode.
+    let commit = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(commit.commit_text.as_deref(), Some("Rust-1.0"));
+    assert_eq!(session.state(), SessionState::Idle);
+
+    // Next lowercase key is Japanese romaji again.
+    let next = send(&mut session, KeyEvent::ch('a'), &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(span_texts(&next), vec!["あ"]);
+}
+
+#[test]
+fn latin_mode_space_commits_with_trailing_space_and_f9_commits_fullwidth() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    send_with_shift(&mut session, KeyCode::Char('G'), true, &converter);
+    for (ch, shift) in [
+        ('i', false),
+        ('t', false),
+        ('H', true),
+        ('u', false),
+        ('b', false),
+    ] {
+        send_with_shift(&mut session, KeyCode::Char(ch), shift, &converter);
+    }
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("GitHub "));
+    assert_eq!(session.state(), SessionState::Idle);
+
+    // Backspace & F9 fullwidth conversion.
+    send_with_shift(&mut session, KeyCode::Char('A'), true, &converter);
+    send(&mut session, KeyEvent::ch('b'), &converter, READY);
+    send(&mut session, KeyEvent::ch('c'), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    let fw = send(&mut session, KeyEvent::plain(KeyCode::F9), &converter, READY);
+    assert_eq!(fw.commit_text.as_deref(), Some("Ａｂ"));
+    assert_eq!(session.state(), SessionState::Idle);
+}
+
+#[test]
+fn shift_letter_mid_japanese_commits_japanese_and_starts_latin() {
+    let converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string(), "京".to_string()], false),
+            (4, vec!["は".to_string()], false),
+        ],
+    );
+    let mut session = session();
+
+    // Case 1: during Composing
+    type_text(&mut session, "kyouha", &converter, READY);
+    let u = send_with_shift(&mut session, KeyCode::Char('R'), true, &converter);
+    assert_eq!(u.commit_text.as_deref(), Some("きょうは"));
+    assert_eq!(span_texts(&u), vec!["R"]);
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Case 2: during LiveConverted (commits converted Japanese + learns)
+    type_text(&mut session, "kyouha", &converter, READY);
+    session.trigger_live_convert(Some(""), &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+    let u = send_with_shift(&mut session, KeyCode::Char('R'), true, &converter);
+    assert_eq!(u.commit_text.as_deref(), Some("今日は"));
+    assert_eq!(span_texts(&u), vec!["R"]);
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    assert!(!converter.learned.lock().unwrap().is_empty());
 }
 
 #[test]

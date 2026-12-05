@@ -375,8 +375,18 @@ fn engine_unavailable() -> Response {
 /// A bound, serving daemon.
 pub struct DaemonServer {
     shared: Arc<Shared>,
-    listener: LocalSocketListener,
+    listener: Option<LocalSocketListener>,
+    loader: Option<JoinHandle<()>>,
     config: DaemonConfig,
+}
+
+impl Drop for DaemonServer {
+    fn drop(&mut self) {
+        self.listener.take();
+        if let Some(loader) = self.loader.take() {
+            let _ = loader.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for DaemonServer {
@@ -415,11 +425,12 @@ impl DaemonServer {
         tighten_socket_permissions(&config.socket);
 
         let shared = Arc::new(Shared::new(config.live_ms));
-        start_engine_load(&shared, &config);
+        let loader = start_engine_load(&shared, &config);
         tracing::info!(socket = %config.socket, "nayuta-daemon listening");
         Ok(DaemonServer {
             shared,
-            listener,
+            listener: Some(listener),
+            loader,
             config,
         })
     }
@@ -435,13 +446,11 @@ impl DaemonServer {
     }
 
     /// Blocks, serving clients until `Shutdown` or a signal.
-    pub fn serve(self) -> Result<(), DaemonError> {
-        let DaemonServer {
-            shared,
-            listener,
-            config,
-        } = self;
-        {
+    pub fn serve(mut self) -> Result<(), DaemonError> {
+        let shared = Arc::clone(&self.shared);
+        let listener = self.listener.take();
+        let socket = self.config.socket.clone();
+        if let Some(listener) = listener {
             let incoming = listener.incoming();
             for connection in incoming {
                 if shared.is_shutdown() || stop_requested() {
@@ -461,9 +470,12 @@ impl DaemonServer {
                     }
                 }
             }
+            drop(listener);
         }
-        drop(listener);
-        remove_socket_file(&config.socket);
+        remove_socket_file(&socket);
+        if let Some(loader) = self.loader.take() {
+            let _ = loader.join();
+        }
         tracing::info!("nayuta-daemon stopped");
         Ok(())
     }
@@ -520,7 +532,7 @@ impl DaemonHandle {
     }
 }
 
-fn start_engine_load(shared: &Arc<Shared>, config: &DaemonConfig) {
+fn start_engine_load(shared: &Arc<Shared>, config: &DaemonConfig) -> Option<JoinHandle<()>> {
     let loader = Arc::clone(shared);
     let config = config.clone();
     let spawned = std::thread::Builder::new()
@@ -550,9 +562,13 @@ fn start_engine_load(shared: &Arc<Shared>, config: &DaemonConfig) {
                 }
             }
         });
-    if let Err(error) = spawned {
-        tracing::error!("could not start the engine loader: {error}");
-        shared.set_engine_status(EngineStatus::Failed);
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            tracing::error!("could not start the engine loader: {error}");
+            shared.set_engine_status(EngineStatus::Failed);
+            None
+        }
     }
 }
 
