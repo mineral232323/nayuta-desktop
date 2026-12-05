@@ -33,7 +33,8 @@ mod vocab;
 pub use assets::{resolve_assets_dir, resolve_data_dir, ASSETS_ENV, DATA_ENV};
 pub use bert::{
     encode_refiner_input, BertScorer, EncodedRefinerInput, OnlineLearner, OnlineLearnerState,
-    PhiResult, RefinerOutput, SpanRequest, SurfaceRefiner, MAX_CANDIDATES as BERT_MAX_CANDIDATES,
+    PhiResult, RefinerOutput, SpanRequest, SurfaceRefiner, DEFAULT_INTRA_THREADS,
+    MAX_CANDIDATES as BERT_MAX_CANDIDATES,
     MAX_CTX as BERT_MAX_CTX, MAX_READ as BERT_MAX_READ, MAX_SURF as BERT_MAX_SURF,
 };
 pub use bigram::{BigramLM, BIGRAM_MAGIC};

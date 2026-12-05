@@ -1,0 +1,704 @@
+//! End-to-end checks of the `Session` state machine against a scripted converter.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use nayuta_engine::{Converter, Segment as EngineSegment};
+use nayuta_proto::{EngineStatus, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate};
+use nayuta_session::{RomajiState, Session, SessionState};
+
+/// (context, reading, candidates, chosen) recorded by every `learn` call.
+type Learned = (String, String, Vec<String>, usize);
+
+/// Converter whose segmentations and candidates are scripted per reading.
+#[derive(Debug, Default)]
+struct MockConverter {
+    /// reading → (segment character lengths, candidates, ambiguous)
+    segmentations: HashMap<String, Vec<(usize, Vec<String>, bool)>>,
+    /// reading → candidate surfaces
+    candidates: HashMap<String, Vec<String>>,
+    /// reading → whole-sentence candidates
+    sentences: HashMap<String, Vec<String>>,
+    learned: Mutex<Vec<Learned>>,
+}
+
+impl MockConverter {
+    fn with_segments(reading: &str, spec: Vec<(usize, Vec<String>, bool)>) -> Self {
+        let mut mock = MockConverter::default();
+        mock.segmentations.insert(reading.to_string(), spec);
+        mock
+    }
+
+    fn learned(&self) -> Vec<Learned> {
+        self.learned.lock().unwrap().clone()
+    }
+}
+
+impl Converter for MockConverter {
+    fn convert(&self, reading: &str, _context: &str) -> Vec<String> {
+        self.sentences
+            .get(reading)
+            .cloned()
+            .unwrap_or_else(|| vec![reading.to_string()])
+    }
+
+    fn segments(&self, reading: &str, _context: &str) -> Vec<EngineSegment> {
+        let chars: Vec<char> = reading.chars().collect();
+        let Some(spec) = self.segmentations.get(reading) else {
+            return vec![EngineSegment {
+                start: 0,
+                end: chars.len(),
+                candidates: self.candidates_for(reading),
+                ambiguous: false,
+                ambiguity_score: 0.0,
+            }];
+        };
+        let mut start = 0;
+        let mut out = Vec::new();
+        for (len, candidates, ambiguous) in spec {
+            let end = (start + len).min(chars.len());
+            out.push(EngineSegment {
+                start,
+                end,
+                candidates: candidates.clone(),
+                ambiguous: *ambiguous,
+                ambiguity_score: 0.0,
+            });
+            start = end;
+        }
+        out
+    }
+
+    fn candidates_for(&self, reading: &str) -> Vec<String> {
+        self.candidates
+            .get(reading)
+            .cloned()
+            .unwrap_or_else(|| vec![reading.to_string()])
+    }
+
+    fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize) {
+        self.learned.lock().unwrap().push((
+            context.to_string(),
+            reading.to_string(),
+            candidates.to_vec(),
+            chosen,
+        ));
+    }
+}
+
+const READY: EngineStatus = EngineStatus::Ready;
+
+fn session() -> Session {
+    Session::with_live_delay_ms(500)
+}
+
+fn send(
+    session: &mut Session,
+    key: KeyEvent,
+    converter: &MockConverter,
+    status: EngineStatus,
+) -> UiUpdate {
+    session.process_key(&key, Some(""), converter, status)
+}
+
+fn send_with_shift(
+    session: &mut Session,
+    key: KeyCode,
+    shift: bool,
+    converter: &MockConverter,
+) -> UiUpdate {
+    let event = KeyEvent {
+        code: key,
+        modifiers: Modifiers {
+            shift,
+            ..Modifiers::none()
+        },
+    };
+    send(session, event, converter, READY)
+}
+
+fn type_text(
+    session: &mut Session,
+    text: &str,
+    converter: &MockConverter,
+    status: EngineStatus,
+) -> UiUpdate {
+    let mut last = UiUpdate::passthrough();
+    for c in text.chars() {
+        last = send(session, KeyEvent::ch(c), converter, status);
+    }
+    last
+}
+
+fn span_texts(update: &UiUpdate) -> Vec<String> {
+    update.preedit.iter().map(|span| span.text.clone()).collect()
+}
+
+#[test]
+fn typing_composes_the_reading_and_arms_the_live_timer() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    let update = type_text(&mut session, "kyou", &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょう");
+    assert_eq!(span_texts(&update), vec!["きょう"]);
+    assert_eq!(update.preedit[0].style, PreeditStyle::Underline);
+    assert_eq!(update.live_convert_after_ms, Some(500));
+    assert!(update.handled);
+
+    // An incomplete romaji syllable must not arm the timer.
+    let update = send(&mut session, KeyEvent::ch('k'), &converter, READY);
+    assert_eq!(span_texts(&update), vec!["きょうk"]);
+    assert_eq!(update.live_convert_after_ms, None);
+}
+
+#[test]
+fn a_zero_live_delay_disables_the_timer() {
+    let converter = MockConverter::default();
+    let mut session = Session::with_live_delay_ms(0);
+    let update = type_text(&mut session, "kyou", &converter, READY);
+    assert_eq!(update.live_convert_after_ms, None);
+}
+
+#[test]
+fn live_conversion_then_typing_through_returns_to_composing() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string(), "京".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+
+    let update = session.trigger_live_convert(Some(""), &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+    assert_eq!(span_texts(&update), vec!["今日"]);
+    assert!(update.candidates.is_none());
+    assert_eq!(update.live_convert_after_ms, None);
+    assert!(update.commit_text.is_none());
+
+    // Typing through must not commit: it returns to Composing and appends the new character.
+    let update = send(&mut session, KeyEvent::ch('h'), &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょう");
+    assert!(update.commit_text.is_none());
+    assert_eq!(span_texts(&update), vec!["きょうh"]);
+    assert_eq!(update.live_convert_after_ms, None);
+    assert!(update.handled);
+}
+
+#[test]
+fn live_conversion_stays_composing_when_nothing_changed() {
+    let converter = MockConverter::with_segments("あ", vec![(1, vec!["あ".to_string()], false)]);
+    let mut session = session();
+    type_text(&mut session, "a", &converter, READY);
+    let update = session.trigger_live_convert(None, &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(span_texts(&update), vec!["あ"]);
+    assert_eq!(update.live_convert_after_ms, None);
+}
+
+#[test]
+fn live_conversion_waits_while_the_engine_loads() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, EngineStatus::Loading);
+    let update = session.trigger_live_convert(Some(""), &converter, EngineStatus::Loading);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert!(update.aux_text.is_some());
+    assert_eq!(update.live_convert_after_ms, None);
+}
+
+#[test]
+fn space_enters_segment_conversion_and_enter_commits_and_learns() {
+    let converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string(), "京".to_string()], false),
+            (1, vec!["は".to_string(), "葉".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouha", &converter, READY);
+
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 0);
+    assert_eq!(span_texts(&update), vec!["今日", "は"]);
+    assert_eq!(update.preedit[0].style, PreeditStyle::Selected);
+    assert_eq!(update.preedit[1].style, PreeditStyle::Underline);
+    let candidates = update.candidates.expect("candidate window");
+    assert_eq!(candidates.cursor, 0);
+    assert_eq!(candidates.page_size, 9);
+    assert_eq!(candidates.items.len(), 2);
+
+    // Space cycles the candidate of the focused segment.
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(update.candidates.as_ref().unwrap().cursor, 1);
+    assert_eq!(span_texts(&update), vec!["京", "は"]);
+
+    // Focus moves to the second segment.
+    send(&mut session, KeyEvent::plain(KeyCode::Right), &converter, READY);
+    assert_eq!(session.focused_segment(), 1);
+
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("京は"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert!(update.preedit.is_empty());
+    assert!(update.candidates.is_none());
+
+    let learned = converter.learned();
+    assert_eq!(learned.len(), 2);
+    assert_eq!(learned[0].1, "きょう");
+    assert_eq!(learned[0].3, 1);
+    assert_eq!(learned[1].1, "は");
+    assert_eq!(learned[1].3, 0);
+}
+
+#[test]
+fn shift_arrows_resize_the_focused_segment() {
+    let mut converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (2, vec!["今日".to_string()], false),
+            (2, vec!["歯".to_string()], false),
+        ],
+    );
+    // Re-queried spans after the resize.
+    converter
+        .candidates
+        .insert("きょう".to_string(), vec!["今日".to_string(), "京".to_string()]);
+    converter
+        .candidates
+        .insert("よう".to_string(), vec!["用".to_string()]);
+    converter
+        .candidates
+        .insert("う".to_string(), vec!["う".to_string()]);
+
+    let mut session = session();
+    type_text(&mut session, "kyouha", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.segments().len(), 2);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 2));
+
+    // Extend: 今日 gets one more character from the next segment.
+    send_with_shift(&mut session, KeyCode::Right, true, &converter);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 3));
+    assert_eq!((session.segments()[1].start, session.segments()[1].end), (3, 4));
+    assert_eq!(
+        session.segments()[0].candidates,
+        vec!["今日".to_string(), "京".to_string()]
+    );
+
+    // Extend past the end of the reading: the next segment disappears.
+    send_with_shift(&mut session, KeyCode::Right, true, &converter);
+    assert_eq!(session.segments().len(), 1);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 4));
+
+    // Shrink: the dropped character becomes a new segment of its own.
+    send_with_shift(&mut session, KeyCode::Left, true, &converter);
+    assert_eq!(session.segments().len(), 2);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 3));
+    assert_eq!((session.segments()[1].start, session.segments()[1].end), (3, 4));
+
+    // Shrinking back gives the character to the following segment.
+    send_with_shift(&mut session, KeyCode::Left, true, &converter);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 2));
+    assert_eq!((session.segments()[1].start, session.segments()[1].end), (2, 4));
+    assert_eq!(session.segments().len(), 2);
+}
+
+#[test]
+fn tab_jumps_between_ambiguous_segments() {
+    let converter = MockConverter::with_segments(
+        "きょうはい",
+        vec![
+            (2, vec!["今日".to_string()], false),
+            (2, vec!["歯".to_string(), "葉".to_string()], true),
+            (1, vec!["い".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouhai", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.focused_segment(), 0);
+
+    send_with_shift(&mut session, KeyCode::Tab, false, &converter);
+    assert_eq!(session.focused_segment(), 1, "Tab jumps to the ambiguous word");
+
+    // No further ambiguous segment: falls back to the next segment.
+    send_with_shift(&mut session, KeyCode::Tab, false, &converter);
+    assert_eq!(session.focused_segment(), 2);
+
+    // Shift+Tab finds the ambiguous segment again.
+    send_with_shift(&mut session, KeyCode::Tab, true, &converter);
+    assert_eq!(session.focused_segment(), 1);
+}
+
+#[test]
+fn tab_from_live_conversion_focuses_the_first_ambiguous_segment() {
+    let converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (1, vec!["は".to_string()], true),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouha", &converter, READY);
+    session.trigger_live_convert(None, &converter, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+
+    let update = send_with_shift(&mut session, KeyCode::Tab, false, &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 1);
+    assert_eq!(update.preedit[1].style, PreeditStyle::Selected);
+    assert_eq!(update.preedit[0].style, PreeditStyle::Underline);
+}
+
+#[test]
+fn digit_selects_a_candidate_and_commits_a_single_segment() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string(), "京".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+
+    let update = send(&mut session, KeyEvent::ch('2'), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("京"));
+    assert_eq!(session.state(), SessionState::Idle);
+    let learned = converter.learned();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].2, vec!["今日".to_string(), "京".to_string()]);
+    assert_eq!(learned[0].3, 1);
+}
+
+#[test]
+fn direct_candidate_selection_commits_the_whole_sentence() {
+    let mut converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string(), "京".to_string()], false)],
+    );
+    converter.sentences.insert(
+        "きょう".to_string(),
+        vec!["今日".to_string(), "京".to_string()],
+    );
+
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    let update = session.select_candidate(1, Some(""), &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("京"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(converter.learned().len(), 1);
+}
+
+#[test]
+fn typing_in_segment_mode_commits_and_starts_a_new_composition() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+
+    let update = send(&mut session, KeyEvent::ch('a'), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("今日"));
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "あ");
+    assert_eq!(span_texts(&update), vec!["あ"]);
+    assert_eq!(update.live_convert_after_ms, Some(500));
+    assert_eq!(converter.learned().len(), 1);
+}
+
+#[test]
+fn escape_and_backspace_leave_segment_mode_without_committing() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょう");
+    assert_eq!(span_texts(&update), vec!["きょう"]);
+    assert!(update.commit_text.is_none());
+    assert!(update.candidates.is_none());
+    assert!(converter.learned().is_empty());
+}
+
+#[test]
+fn enter_commits_the_raw_reading_without_learning() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("きょう"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert!(converter.learned().is_empty());
+}
+
+#[test]
+fn f6_and_f7_commit_hiragana_and_katakana() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::F7), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("キョウ"));
+    assert_eq!(session.state(), SessionState::Idle);
+
+    type_text(&mut session, "kyou", &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::F6), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("きょう"));
+}
+
+#[test]
+fn backspace_deletes_romaji_first_then_reading() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyo", &converter, READY);
+    // "ky" + "o" already produced きょ.
+    assert_eq!(session.reading(), "きょ");
+
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert_eq!(session.reading(), "き");
+    assert_eq!(span_texts(&update), vec!["き"]);
+
+    send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(session.reading(), "");
+
+    // Backspace with nothing to delete is passed to the application.
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert!(!update.handled);
+}
+
+#[test]
+fn focus_out_and_reset_clear_the_input() {
+    let converter = MockConverter::default();
+
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    let update = session.focus_out();
+    assert!(update.handled);
+    assert!(update.preedit.is_empty());
+    assert!(update.candidates.is_none());
+    assert_eq!(update.live_convert_after_ms, None);
+    assert_eq!(session.state(), SessionState::Idle);
+
+    let mut session = self::session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    let update = session.reset();
+    assert!(update.preedit.is_empty());
+    assert!(update.candidates.is_none());
+    assert_eq!(session.state(), SessionState::Idle);
+}
+
+#[test]
+fn command_modifiers_pass_through() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    let ctrl_k = KeyEvent {
+        code: KeyCode::Char('k'),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        },
+    };
+    let update = send(&mut session, ctrl_k.clone(), &converter, READY);
+    assert!(!update.handled);
+    assert_eq!(session.state(), SessionState::Idle);
+
+    type_text(&mut session, "kyou", &converter, READY);
+    let update = send(&mut session, ctrl_k, &converter, READY);
+    assert!(!update.handled);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(span_texts(&update), vec!["きょう"]);
+}
+
+#[test]
+fn idle_state_passes_uppercase_digits_and_navigation_through() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    for key in [
+        KeyCode::Char('A'),
+        KeyCode::Char('1'),
+        KeyCode::Space,
+        KeyCode::Enter,
+        KeyCode::Backspace,
+        KeyCode::Left,
+        KeyCode::F7,
+    ] {
+        let update = send(&mut session, KeyEvent::plain(key.clone()), &converter, READY);
+        assert!(!update.handled, "{key:?} should pass through");
+        assert!(update.preedit.is_empty());
+    }
+    assert_eq!(session.state(), SessionState::Idle);
+}
+
+#[test]
+fn romaji_state_is_reachable_through_the_session() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "n", &converter, READY);
+    assert_eq!(session.pending_romaji(), "n");
+    let state = RomajiState::new();
+    assert!(state.is_empty());
+}
+
+#[test]
+fn enter_commits_pending_romaji_instead_of_dropping_it() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyouk", &converter, READY);
+    assert_eq!(session.reading(), "きょう");
+    assert_eq!(session.pending_romaji(), "k");
+
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("きょうk"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(session.pending_romaji(), "");
+
+    // A trailing "n" still becomes ん.
+    let mut session = self::session();
+    type_text(&mut session, "kyoun", &converter, READY);
+    assert_eq!(session.pending_romaji(), "n");
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("きょうん"));
+}
+
+#[test]
+fn space_with_pending_romaji_stays_composing() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, vec!["今日".to_string()], false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouk", &converter, READY);
+    assert_eq!(session.pending_romaji(), "k");
+
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing, "cannot convert a partial syllable");
+    assert_eq!(session.pending_romaji(), "k", "the pending syllable must not be stranded");
+    assert_eq!(span_texts(&update), vec!["きょうk"]);
+    assert!(update.candidates.is_none());
+    assert_eq!(update.live_convert_after_ms, None);
+    assert!(update.handled);
+    assert!(converter.learned().is_empty());
+
+    // Finishing the syllable makes Space convert as usual.
+    let update = type_text(&mut session, "a", &converter, READY);
+    assert_eq!(session.reading(), "きょうか");
+    assert_eq!(update.live_convert_after_ms, Some(500));
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert!(update.candidates.is_some());
+}
+
+#[test]
+fn f6_and_f7_commit_pending_romaji_too() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyouk", &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::F6), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("きょうk"));
+
+    type_text(&mut session, "kyouk", &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::F7), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("キョウk"));
+}
+
+/// Ten candidates: selections at index 8+ are outside the model's 8-candidate window.
+fn wide_candidates() -> Vec<String> {
+    (0..10).map(|index| format!("候補{index}")).collect()
+}
+
+#[test]
+fn learning_is_skipped_for_selections_beyond_the_model_window() {
+    let converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, wide_candidates(), false)],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+
+    // "9" selects index 8: it must be committed without training the learner on index 7.
+    let update = send(&mut session, KeyEvent::ch('9'), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("候補8"));
+    assert!(
+        converter.learned().is_empty(),
+        "chosen = 8 must not be clamped to 7 for learning: {:?}",
+        converter.learned()
+    );
+
+    // Index 7 is inside the window and must still be learned correctly.
+    let mut session = self::session();
+    type_text(&mut session, "kyou", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    let update = send(&mut session, KeyEvent::ch('8'), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("候補7"));
+    let learned = converter.learned();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].2.len(), 8, "the list is truncated to the model window");
+    assert_eq!(learned[0].3, 7);
+}
+
+#[test]
+fn direct_selection_beyond_the_model_window_does_not_learn() {
+    let mut converter = MockConverter::with_segments(
+        "きょう",
+        vec![(3, wide_candidates(), false)],
+    );
+    converter
+        .sentences
+        .insert("きょう".to_string(), wide_candidates());
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+
+    let update = session.select_candidate(8, Some(""), &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("候補8"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert!(converter.learned().is_empty());
+
+    let mut session = self::session();
+    type_text(&mut session, "kyou", &converter, READY);
+    let update = session.select_candidate(2, Some(""), &converter);
+    assert_eq!(update.commit_text.as_deref(), Some("候補2"));
+    let learned = converter.learned();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(learned[0].3, 2);
+}
+
+#[test]
+fn segment_learning_uses_the_running_sentence_context() {
+    let converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (1, vec!["は".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouha", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+
+    let event = KeyEvent::plain(KeyCode::Enter);
+    let update = session.process_key(&event, Some("前"), &converter, READY);
+    assert_eq!(update.commit_text.as_deref(), Some("今日は"));
+
+    let learned = converter.learned();
+    assert_eq!(learned.len(), 2);
+    assert_eq!(learned[0].0, "前", "first segment uses the surrounding context");
+    assert_eq!(
+        learned[1].0, "前今日",
+        "later segments see the confirmed prefix of the same sentence"
+    );
+}

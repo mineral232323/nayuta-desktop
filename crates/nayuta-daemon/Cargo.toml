@@ -1,0 +1,31 @@
+[package]
+name = "nayuta-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nayuta resident conversion daemon (local socket server)"
+
+[lib]
+name = "nayuta_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nayuta-daemon"
+path = "src/main.rs"
+
+[dependencies]
+nayuta-engine = { path = "../nayuta-engine" }
+nayuta-proto = { path = "../nayuta-proto" }
+nayuta-session = { path = "../nayuta-session" }
+interprocess.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+nayuta-client = { path = "../nayuta-client" }
+tempfile.workspace = true

@@ -15,6 +15,12 @@ pub use scorer::{
 
 use ort::environment::{Environment, EnvironmentBuilder};
 
+/// Default ONNX Runtime intra-op thread count per model session.
+///
+/// The daemon hosts desktop-sized (12-layer) rerankers; two threads per session keep latency low
+/// without starving the other sessions or the IPC loop.
+pub const DEFAULT_INTRA_THREADS: usize = 2;
+
 /// Platform file name of the ONNX Runtime dynamic library.
 ///
 /// * Linux: `libonnxruntime.so`

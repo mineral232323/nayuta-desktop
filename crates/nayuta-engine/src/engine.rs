@@ -59,6 +59,11 @@ pub struct EngineConfig {
     pub surface_refiner_enabled: Option<bool>,
     /// Whether to update `online_learner.json` on `learn` (defaults to enabled).
     pub online_learning_enabled: Option<bool>,
+    /// ONNX Runtime intra-op thread count per session.
+    ///
+    /// `None` falls back to `NAYUTA_INTRA_THREADS` and then to
+    /// [`DEFAULT_INTRA_THREADS`](crate::DEFAULT_INTRA_THREADS) (2).
+    pub intra_threads: Option<usize>,
 }
 
 impl EngineConfig {
@@ -78,6 +83,14 @@ impl EngineConfig {
             ..EngineConfig::default()
         }
     }
+}
+
+/// Parses a positive integer environment override.
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
 }
 
 fn env_flag(name: &str, default: bool) -> bool {
@@ -160,7 +173,17 @@ impl NayutaEngine {
             None
         };
 
-        let scorer = match BertScorer::load(assets_dir.join("model/scorer.onnx"), vocab.clone()) {
+        let intra_threads = config
+            .intra_threads
+            .or_else(|| env_usize("NAYUTA_INTRA_THREADS"))
+            .unwrap_or(crate::bert::DEFAULT_INTRA_THREADS)
+            .max(1);
+
+        let scorer = match BertScorer::load(
+            assets_dir.join("model/scorer.onnx"),
+            vocab.clone(),
+            Some(intra_threads),
+        ) {
             Ok(scorer) => {
                 tracing::info!("scorer loaded (hidden = {})", scorer.hidden());
                 Some(scorer)
@@ -175,7 +198,11 @@ impl NayutaEngine {
             .surface_refiner_enabled
             .unwrap_or_else(|| env_flag("NAYUTA_SURFACE_REFINER", true));
         let refiner = if refiner_enabled {
-            match SurfaceRefiner::load(assets_dir.join("model/surface_refiner.onnx"), vocab.clone()) {
+            match SurfaceRefiner::load(
+                assets_dir.join("model/surface_refiner.onnx"),
+                vocab.clone(),
+                Some(intra_threads),
+            ) {
                 Ok(refiner) => refiner,
                 Err(e) => {
                     tracing::warn!("surface refiner disabled after load error: {e}");

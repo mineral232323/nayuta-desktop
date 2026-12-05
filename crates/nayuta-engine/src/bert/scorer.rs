@@ -8,7 +8,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{OutputSelector, RunOptions, Session};
 use ort::value::Tensor;
 
-use crate::bert::{environment, ort_error};
+use crate::bert::{environment, ort_error, DEFAULT_INTRA_THREADS};
 use crate::error::{EngineError, Result};
 use crate::vocab::CharVocab;
 
@@ -66,7 +66,14 @@ impl fmt::Debug for BertScorer {
 
 impl BertScorer {
     /// Creates a session for `model/scorer.onnx`, using `vocab` for tokenization.
-    pub fn load(model_path: impl AsRef<Path>, vocab: CharVocab) -> Result<Self> {
+    ///
+    /// `intra_threads` caps the ONNX Runtime intra-op thread pool (two per-model threads keep the
+    /// daemon responsive on desktop while still using both P-cores); `None` uses the same default.
+    pub fn load(
+        model_path: impl AsRef<Path>,
+        vocab: CharVocab,
+        intra_threads: Option<usize>,
+    ) -> Result<Self> {
         let model = model_path.as_ref().to_path_buf();
         if !model.exists() {
             return Err(EngineError::AssetMissing(model));
@@ -76,7 +83,7 @@ impl BertScorer {
         })?;
         let builder = Session::builder(env).map_err(|e| ort_error("Session::builder", e))?;
         let builder = builder
-            .with_intra_threads(2)
+            .with_intra_threads(intra_threads.unwrap_or(DEFAULT_INTRA_THREADS).max(1))
             .map_err(|e| ort_error("with_intra_threads", e))?;
         let mut builder = builder
             .with_optimization_level(GraphOptimizationLevel::Level3)

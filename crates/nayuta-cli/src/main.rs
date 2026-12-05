@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
+use nayuta_client::{ClientConfig, NayutaClient};
 use nayuta_engine::{open_engine, Converter, NayutaEngine, Segment};
+use nayuta_proto::{EngineStatus, Response};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
@@ -71,6 +73,23 @@ enum Command {
         #[arg(long, default_value = "")]
         context: String,
     },
+    /// Show the state of the running conversion daemon.
+    DaemonStatus {
+        /// Socket path (defaults to `NAYUTA_SOCKET_PATH` or the per-user desktop path).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Emit JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or edit the daemon's user dictionary.
+    UserDict {
+        #[command(subcommand)]
+        action: UserDictAction,
+        /// Socket path (defaults to `NAYUTA_SOCKET_PATH` or the per-user desktop path).
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+    },
     /// Batch-convert a JSONL/plain-text input and report p50/p95 latency.
     Parity {
         /// Input file: JSONL `{"reading": "...", "context": "..."}` or one reading per line.
@@ -86,6 +105,26 @@ enum Command {
         #[arg(long)]
         quiet: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum UserDictAction {
+    /// Add (or move to the front) a user dictionary entry.
+    Add {
+        /// Hiragana reading.
+        reading: String,
+        /// Surface to convert it to.
+        surface: String,
+    },
+    /// Remove a user dictionary entry.
+    Remove {
+        /// Hiragana reading.
+        reading: String,
+        /// Surface to remove.
+        surface: String,
+    },
+    /// List every user dictionary entry.
+    List,
 }
 
 #[derive(Debug, Serialize)]
@@ -363,6 +402,102 @@ fn cmd_parity(
     Ok(())
 }
 
+fn daemon_client(socket: Option<PathBuf>) -> Result<NayutaClient, String> {
+    let mut config = ClientConfig {
+        auto_spawn: false,
+        ..ClientConfig::default()
+    };
+    if let Some(socket) = socket {
+        config.endpoint = socket.to_string_lossy().into_owned();
+    }
+    NayutaClient::connect(config).map_err(|e| format!("{e} (is nayuta-daemon running?)"))
+}
+
+fn status_name(status: EngineStatus) -> &'static str {
+    match status {
+        EngineStatus::Loading => "loading",
+        EngineStatus::Ready => "ready",
+        EngineStatus::Degraded => "degraded",
+        EngineStatus::Failed => "failed",
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonStatusOutput {
+    endpoint: String,
+    engine_status: String,
+    has_scorer: bool,
+    has_refiner: bool,
+    online_updates: u64,
+    user_dict_entries: usize,
+    daemon_pid: u32,
+    protocol_version: u32,
+}
+
+fn cmd_daemon_status(socket: Option<PathBuf>, json: bool) -> Result<(), String> {
+    let mut client = daemon_client(socket)?;
+    let status = client.status().map_err(|e| e.to_string())?;
+    let hello = client.hello_info();
+    let output = DaemonStatusOutput {
+        endpoint: client.endpoint().to_string(),
+        engine_status: status_name(status.engine_status).to_string(),
+        has_scorer: status.has_scorer,
+        has_refiner: status.has_refiner,
+        online_updates: status.online_updates,
+        user_dict_entries: status.user_dict_entries,
+        daemon_pid: hello.daemon_pid,
+        protocol_version: hello.protocol_version,
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!("endpoint:      {}", output.endpoint);
+    println!("pid:           {}", output.daemon_pid);
+    println!("protocol:      v{}", output.protocol_version);
+    println!("engine:        {}", output.engine_status);
+    println!("scorer:        {}", output.has_scorer);
+    println!("refiner:       {}", output.has_refiner);
+    println!("online update: {}", output.online_updates);
+    println!("user dict:     {} entries", output.user_dict_entries);
+    Ok(())
+}
+
+fn cmd_user_dict(action: UserDictAction, socket: Option<PathBuf>) -> Result<(), String> {
+    let mut client = daemon_client(socket)?;
+    match action {
+        UserDictAction::Add { reading, surface } => {
+            match client
+                .user_dict_add(&reading, &surface)
+                .map_err(|e| e.to_string())?
+            {
+                Response::Ok => println!("added\t{reading}\t{surface}"),
+                Response::Error { message } => return Err(message),
+                other => return Err(format!("unexpected response: {other:?}")),
+            }
+        }
+        UserDictAction::Remove { reading, surface } => {
+            match client
+                .user_dict_remove(&reading, &surface)
+                .map_err(|e| e.to_string())?
+            {
+                Response::Ok => println!("removed\t{reading}\t{surface}"),
+                Response::Error { message } => return Err(message),
+                other => return Err(format!("unexpected response: {other:?}")),
+            }
+        }
+        UserDictAction::List => {
+            for (reading, surface) in client.user_dict_list().map_err(|e| e.to_string())? {
+                println!("{reading}\t{surface}");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -395,6 +530,8 @@ fn main() {
             data,
             context,
         } => cmd_repl(assets, data, context),
+        Command::DaemonStatus { socket, json } => cmd_daemon_status(socket, json),
+        Command::UserDict { action, socket } => cmd_user_dict(action, socket),
         Command::Parity {
             input,
             assets,

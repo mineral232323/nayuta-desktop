@@ -8,7 +8,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{OutputSelector, RunOptions, Session};
 use ort::value::Tensor;
 
-use crate::bert::{environment, ort_error};
+use crate::bert::{environment, ort_error, DEFAULT_INTRA_THREADS};
 use crate::error::{EngineError, Result};
 use crate::vocab::CharVocab;
 
@@ -145,12 +145,22 @@ impl fmt::Debug for SurfaceRefiner {
 
 impl SurfaceRefiner {
     /// Loads `model/surface_refiner.onnx`, returning `None` when the asset is absent.
-    pub fn load_or_none(model_path: impl AsRef<Path>, vocab: CharVocab) -> Option<Self> {
-        Self::load(model_path, vocab).ok().flatten()
+    pub fn load_or_none(
+        model_path: impl AsRef<Path>,
+        vocab: CharVocab,
+        intra_threads: Option<usize>,
+    ) -> Option<Self> {
+        Self::load(model_path, vocab, intra_threads).ok().flatten()
     }
 
     /// Loads the refiner, failing when the asset is missing or the session cannot be created.
-    pub fn load(model_path: impl AsRef<Path>, vocab: CharVocab) -> Result<Option<Self>> {
+    ///
+    /// `intra_threads` caps the ONNX Runtime intra-op thread pool; `None` uses the shared default.
+    pub fn load(
+        model_path: impl AsRef<Path>,
+        vocab: CharVocab,
+        intra_threads: Option<usize>,
+    ) -> Result<Option<Self>> {
         let model = model_path.as_ref().to_path_buf();
         if !model.exists() {
             tracing::debug!(
@@ -164,7 +174,7 @@ impl SurfaceRefiner {
         })?;
         let builder = Session::builder(env).map_err(|e| ort_error("Session::builder", e))?;
         let builder = builder
-            .with_intra_threads(2)
+            .with_intra_threads(intra_threads.unwrap_or(DEFAULT_INTRA_THREADS).max(1))
             .map_err(|e| ort_error("with_intra_threads", e))?;
         let builder = builder
             .with_inter_threads(1)

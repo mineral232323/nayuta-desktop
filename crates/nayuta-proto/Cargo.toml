@@ -1,0 +1,15 @@
+[package]
+name = "nayuta-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nayuta desktop IPC protocol: logical key types, request/response frames, endpoint discovery"
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+interprocess.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
