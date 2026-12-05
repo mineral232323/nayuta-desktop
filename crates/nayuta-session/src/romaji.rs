@@ -74,7 +74,7 @@ fn kana_table() -> &'static HashMap<&'static str, &'static str> {
             ("ma", "ま"), ("mi", "み"), ("mu", "む"), ("me", "め"), ("mo", "も"),
             ("ya", "や"), ("yu", "ゆ"), ("yo", "よ"), ("ye", "いぇ"),
             ("ra", "ら"), ("ri", "り"), ("ru", "る"), ("re", "れ"), ("ro", "ろ"),
-            ("wa", "わ"), ("wi", "ゐ"), ("we", "ゑ"), ("wo", "を"),
+            ("wa", "わ"), ("wi", "うぃ"), ("we", "うぇ"), ("wo", "を"),
             ("va", "ゔぁ"), ("vi", "ゔぃ"), ("vu", "ゔ"), ("ve", "ゔぇ"), ("vo", "ゔぉ"),
             // 小書き (x / l)
             ("xa", "ぁ"), ("xi", "ぃ"), ("xu", "ぅ"), ("xe", "ぇ"), ("xo", "ぉ"),
@@ -453,6 +453,10 @@ mod tests {
         assert_eq!(converted("vu"), "ゔ");
         assert_eq!(converted("thi"), "てぃ");
         assert_eq!(converted("wha"), "うぁ");
+        assert_eq!(converted("wi"), "うぃ");
+        assert_eq!(converted("we"), "うぇ");
+        assert_eq!(converted("wyi"), "ゐ");
+        assert_eq!(converted("wye"), "ゑ");
     }
 
     #[test]
