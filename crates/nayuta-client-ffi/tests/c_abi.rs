@@ -138,6 +138,7 @@ fn c_abi_round_trip_and_clean_free() {
         data: Some(data),
         live_ms: 500,
         intra_threads: Some(1),
+        ..DaemonConfig::default()
     })
     .unwrap()
     .spawn();

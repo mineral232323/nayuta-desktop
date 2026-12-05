@@ -25,6 +25,7 @@ mod bytes;
 mod dictionary;
 mod engine;
 mod english;
+mod english_words;
 pub mod error;
 pub mod lattice;
 mod user_dict;
@@ -41,6 +42,7 @@ pub use bigram::{BigramLM, BIGRAM_MAGIC};
 pub use dictionary::{Dictionary, NDICT_HEADER, NDICT_MAGIC, NDICT_VERSION, UNKNOWN_COST};
 pub use engine::{open_engine, Converter, EngineConfig, NayutaEngine, Segment};
 pub use english::EnglishLexicon;
+pub use english_words::EnglishWordList;
 pub use error::{EngineError, Result};
 pub use lattice::{
     apply_surface_refiner, build_lattice, build_refiner_span_candidates, build_segment_candidates,

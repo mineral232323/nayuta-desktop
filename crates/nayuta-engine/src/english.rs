@@ -86,6 +86,11 @@ impl EnglishLexicon {
     pub fn lookup(&self, reading: &str) -> Option<&str> {
         self.map.get(reading).map(String::as_str)
     }
+
+    /// Iterates over all English surfaces in the lexicon.
+    pub fn values(&self) -> impl Iterator<Item = &str> {
+        self.map.values().map(String::as_str)
+    }
 }
 
 fn gunzip(bytes: &[u8]) -> Result<Vec<u8>> {

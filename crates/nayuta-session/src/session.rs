@@ -22,6 +22,42 @@ pub const DEFAULT_PAGE_SIZE: usize = 9;
 /// Environment variable overriding [`DEFAULT_LIVE_DELAY_MS`].
 pub const LIVE_DELAY_ENV: &str = "NAYUTA_LIVE_CONVERSION_MS";
 
+/// Environment variable overriding [`AutoEnglishMode`] (`auto` | `candidates` | `off`).
+pub const AUTO_ENGLISH_ENV: &str = "NAYUTA_AUTO_ENGLISH";
+
+/// How lowercase ASCII typing interacts with the English word list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoEnglishMode {
+    /// Switch the preedit directly into `LatinComposing` as soon as the typed sequence breaks
+    /// Japanese romaji and matches a known English word or prefix (default).
+    #[default]
+    Auto,
+    /// Keep the Japanese preedit, but surface matching English words in conversion candidates.
+    Candidates,
+    /// Disable lowercase auto-English detection (`Shift + letter` still triggers `LatinComposing`).
+    Off,
+}
+
+impl AutoEnglishMode {
+    /// Parses `auto`, `candidates`, or `off` (case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "switch" | "on" | "1" | "true" => Some(AutoEnglishMode::Auto),
+            "candidates" | "candidate" => Some(AutoEnglishMode::Candidates),
+            "off" | "0" | "false" | "none" => Some(AutoEnglishMode::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Reads `NAYUTA_AUTO_ENGLISH`, defaulting to [`AutoEnglishMode::Auto`].
+pub fn auto_english_from_env() -> AutoEnglishMode {
+    std::env::var(AUTO_ENGLISH_ENV)
+        .ok()
+        .and_then(|value| AutoEnglishMode::parse(&value))
+        .unwrap_or_default()
+}
+
 /// Which of the input states the session is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -89,11 +125,15 @@ impl Converter for NullConverter {
 pub struct Session {
     romaji: RomajiState,
     reading: String,
+    /// Raw ASCII romaji keystrokes typed for the current Japanese composition (cleared on
+    /// non-ASCII input or mid-reading deletion so auto-English never fires on stale text).
+    raw_romaji: String,
     state: SessionState,
     segments: Vec<Segment>,
     selected: Vec<usize>,
     focused: usize,
     live_delay_ms: u32,
+    auto_english: AutoEnglishMode,
 }
 
 impl fmt::Debug for Session {
@@ -101,10 +141,12 @@ impl fmt::Debug for Session {
         f.debug_struct("Session")
             .field("state", &self.state)
             .field("reading", &self.reading)
+            .field("raw_romaji", &self.raw_romaji)
             .field("pending", &self.romaji.pending())
             .field("segments", &self.segments.len())
             .field("focused", &self.focused)
             .field("live_delay_ms", &self.live_delay_ms)
+            .field("auto_english", &self.auto_english)
             .finish()
     }
 }
@@ -148,21 +190,29 @@ fn ascii_to_fullwidth(text: &str) -> String {
 }
 
 impl Session {
-    /// A session using `NAYUTA_LIVE_CONVERSION_MS` (default [DEFAULT_LIVE_DELAY_MS]).
+    /// A session using `NAYUTA_LIVE_CONVERSION_MS` and `NAYUTA_AUTO_ENGLISH`.
     pub fn new() -> Self {
-        Session::with_live_delay_ms(live_delay_from_env())
+        Session::with_options(live_delay_from_env(), auto_english_from_env())
     }
 
-    /// A session with an explicit live-conversion delay (`0` disables the timer).
+    /// A session with an explicit live-conversion delay (`0` disables the timer) and the default
+    /// auto-English mode.
     pub fn with_live_delay_ms(live_delay_ms: u32) -> Self {
+        Session::with_options(live_delay_ms, AutoEnglishMode::default())
+    }
+
+    /// A session with explicit live-conversion delay and auto-English mode.
+    pub fn with_options(live_delay_ms: u32, auto_english: AutoEnglishMode) -> Self {
         Session {
             romaji: RomajiState::new(),
             reading: String::new(),
+            raw_romaji: String::new(),
             state: SessionState::Idle,
             segments: Vec::new(),
             selected: Vec::new(),
             focused: 0,
             live_delay_ms,
+            auto_english,
         }
     }
 
@@ -174,6 +224,16 @@ impl Session {
     /// Updates the live-conversion delay (`0` disables the timer).
     pub fn set_live_delay_ms(&mut self, live_delay_ms: u32) {
         self.live_delay_ms = live_delay_ms;
+    }
+
+    /// Configured auto-English mode.
+    pub fn auto_english_mode(&self) -> AutoEnglishMode {
+        self.auto_english
+    }
+
+    /// Updates the auto-English mode.
+    pub fn set_auto_english_mode(&mut self, mode: AutoEnglishMode) {
+        self.auto_english = mode;
     }
 
     /// Current state.
@@ -260,17 +320,22 @@ impl Session {
         if engine_segments.is_empty() {
             return self.composing_ui(true).live_after(None);
         }
-        let converted: String = engine_segments
+        self.adopt_segments(engine_segments, converter);
+        self.inject_english_candidates(converter);
+        let converted: String = self
+            .segments
             .iter()
             .filter_map(|segment| segment.candidates.first())
             .cloned()
             .collect();
         if converted == self.reading {
+            self.segments.clear();
+            self.selected.clear();
+            self.focused = 0;
             // Nothing to show yet: stay in Composing without re-arming the timer.
             return self.composing_ui(true).live_after(None);
         }
 
-        self.adopt_segments(engine_segments, converter);
         self.state = SessionState::LiveConverted;
         self.current_ui(true)
     }
@@ -414,6 +479,9 @@ impl Session {
             }
             KeyCode::Char(c) if is_typing_char(*c, key) => {
                 self.begin_typing(*c);
+                if let Some(update) = self.maybe_auto_switch_latin(converter) {
+                    return update;
+                }
                 self.composing_ui(true)
             }
             KeyCode::Char(c) if c.is_ascii_graphic() => {
@@ -426,10 +494,18 @@ impl Session {
                 self.commit_ui(text, true)
             }
             KeyCode::Backspace => {
+                let pending_len = self.romaji.pending().len();
                 if self.romaji.backspace() {
+                    let removed = pending_len.saturating_sub(self.romaji.pending().len());
+                    for _ in 0..removed {
+                        self.raw_romaji.pop();
+                    }
                     return self.composing_ui(true);
                 }
                 if self.reading.pop().is_some() {
+                    // Once an already-converted kana is deleted, stop tracking raw romaji for this
+                    // composition so auto-English never mismatches the edited text.
+                    self.raw_romaji.clear();
                     if self.reading.is_empty() {
                         self.reset_state();
                         return self.empty_ui(true);
@@ -454,10 +530,17 @@ impl Session {
             }
             KeyCode::F6 => self.commit_reading_as_hiragana(),
             KeyCode::F7 => self.commit_reading_as_katakana(),
+            KeyCode::F9 => self.commit_raw_ascii(true),
+            KeyCode::F10 => self.commit_raw_ascii(false),
             KeyCode::Space | KeyCode::Henkan => {
                 if !self.romaji.is_ready_to_convert() {
-                    // An incomplete syllable ("k", "ky") cannot be converted yet; keeping it in
-                    // Composing avoids stranding it in the romaji buffer during segment mode.
+                    // Pending consonant (e.g. "git", "linux", "vim"): if the raw ASCII matches a
+                    // known English word, promote it into English conversion instead of stalling.
+                    if let Some(update) = self.try_english_segment_on_space(converter) {
+                        return update;
+                    }
+                    // Otherwise an incomplete syllable ("k", "ky") cannot be converted yet; keeping
+                    // it in Composing avoids stranding it in the romaji buffer during segment mode.
                     return self.composing_ui(true).live_after(None);
                 }
                 self.start_segment_conversion(surrounding_context, converter, engine_status)
@@ -520,6 +603,8 @@ impl Session {
             }
             KeyCode::F6 => self.commit_reading_as_hiragana(),
             KeyCode::F7 => self.commit_reading_as_katakana(),
+            KeyCode::F9 => self.commit_raw_ascii(true),
+            KeyCode::F10 => self.commit_raw_ascii(false),
             _ => self.current_ui(false),
         }
     }
@@ -604,6 +689,8 @@ impl Session {
             }
             KeyCode::F6 => self.commit_reading_as_hiragana(),
             KeyCode::F7 => self.commit_reading_as_katakana(),
+            KeyCode::F9 => self.commit_raw_ascii(true),
+            KeyCode::F10 => self.commit_raw_ascii(false),
             _ => self.segment_ui(false),
         }
     }
@@ -613,11 +700,149 @@ impl Session {
     /// Appends one typed character (romaji or full-width kana) to the reading.
     fn begin_typing(&mut self, c: char) {
         if is_romaji_char(c) {
+            if c.is_ascii_alphabetic() {
+                // Only keep raw_romaji clean when we started from empty or already tracking ASCII.
+                if self.reading.is_empty() && self.romaji.is_empty() || !self.raw_romaji.is_empty() {
+                    self.raw_romaji.push(c);
+                }
+            } else {
+                self.raw_romaji.clear();
+            }
             let kana = self.romaji.input(c);
             self.reading.push_str(&kana);
         } else {
+            self.raw_romaji.clear();
             self.reading.push(c);
         }
+    }
+
+    /// Switches to `LatinComposing` immediately when `AutoEnglishMode::Auto` is active, the typed
+    /// ASCII sequence has at least 3 letters, Japanese romaji conversion has already broken (an
+    /// ASCII letter leaked into `reading`), and the word list recognizes the prefix.
+    fn maybe_auto_switch_latin(&mut self, converter: &dyn Converter) -> Option<UiUpdate> {
+        if self.auto_english != AutoEnglishMode::Auto {
+            return None;
+        }
+        if self.raw_romaji.len() < 3
+            || !self.raw_romaji.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if !has_romaji_break(&self.reading) {
+            return None;
+        }
+        if !converter.has_english_prefix(&self.raw_romaji) {
+            return None;
+        }
+        let latin = std::mem::take(&mut self.raw_romaji);
+        self.reset_state();
+        self.state = SessionState::LatinComposing;
+        self.reading = latin;
+        Some(self.latin_ui(true))
+    }
+
+    /// Promotes a pending-consonant English word (e.g. `git`, `linux`, `vim`) on `Space`.
+    fn try_english_segment_on_space(&mut self, converter: &dyn Converter) -> Option<UiUpdate> {
+        if self.auto_english == AutoEnglishMode::Off || self.raw_romaji.len() < 3 {
+            return None;
+        }
+        let canonical = converter.english_word(&self.raw_romaji)?;
+        let raw = self.raw_romaji.clone();
+        self.absorb_pending_romaji();
+        let fallback = self.reading.clone();
+        let mut candidates = Vec::new();
+        candidates.push(raw.clone());
+        if canonical != raw {
+            candidates.push(canonical);
+        }
+        if !fallback.is_empty() && !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+        let len = self.reading.chars().count().max(1);
+        self.segments = vec![Segment {
+            start: 0,
+            end: len,
+            candidates,
+            ambiguous: false,
+        }];
+        self.selected = vec![0];
+        self.focused = 0;
+        self.state = SessionState::SegmentConverting;
+        Some(self.current_ui(true))
+    }
+
+    /// Injects matching English candidates when `AutoEnglishMode != Off`.
+    fn inject_english_candidates(&mut self, converter: &dyn Converter) {
+        if self.auto_english == AutoEnglishMode::Off || self.raw_romaji.len() < 3 {
+            return;
+        }
+        let Some(canonical) = converter.english_word(&self.raw_romaji) else {
+            return;
+        };
+        let romaji_broken = has_romaji_break(&self.reading);
+        // For pure-hiragana words (e.g. `made`, `home`, `code`), require >= 4 chars so short
+        // particles/words (`no`, `to`, `are`) stay undisturbed, and place English after the top
+        // Japanese candidate. When romaji broke (e.g. `Candidates` mode on `cmake`/`rust`), put
+        // English first.
+        if !romaji_broken && self.raw_romaji.len() < 4 {
+            return;
+        }
+        let mut english_forms = Vec::new();
+        english_forms.push(self.raw_romaji.clone());
+        if canonical != self.raw_romaji {
+            english_forms.push(canonical);
+        }
+        if romaji_broken {
+            let len = self.reading.chars().count().max(1);
+            let mut candidates = english_forms;
+            for seg_cand in self
+                .segments
+                .first()
+                .map(|s| s.candidates.as_slice())
+                .unwrap_or(&[])
+            {
+                if !candidates.contains(seg_cand) {
+                    candidates.push(seg_cand.clone());
+                }
+            }
+            self.segments = vec![Segment {
+                start: 0,
+                end: len,
+                candidates,
+                ambiguous: false,
+            }];
+            self.selected = vec![0];
+            self.focused = 0;
+        } else if self.segments.len() == 1 {
+            let cands = &mut self.segments[0].candidates;
+            let insert_at = cands.len().min(1);
+            let mut offset = 0;
+            for form in english_forms {
+                if !cands.contains(&form) {
+                    cands.insert(insert_at + offset, form);
+                    offset += 1;
+                }
+            }
+        }
+    }
+
+    fn commit_raw_ascii(&mut self, fullwidth: bool) -> UiUpdate {
+        let base = if !self.raw_romaji.is_empty() {
+            std::mem::take(&mut self.raw_romaji)
+        } else {
+            self.absorb_pending_romaji();
+            std::mem::take(&mut self.reading)
+        };
+        self.reset_state();
+        if base.is_empty() {
+            return self.empty_ui(false);
+        }
+        let text = if fullwidth {
+            ascii_to_fullwidth(&base)
+        } else {
+            base
+        };
+        self.commit_ui(text, true)
     }
 
     /// Folds the pending romaji into the reading.
@@ -658,6 +883,7 @@ impl Session {
             return self.composing_ui(true);
         }
         self.adopt_segments(engine_segments, converter);
+        self.inject_english_candidates(converter);
         self.state = SessionState::SegmentConverting;
         self.current_ui(true)
     }
@@ -948,6 +1174,7 @@ impl Session {
     fn reset_state(&mut self) {
         self.romaji.reset();
         self.reading.clear();
+        self.raw_romaji.clear();
         self.state = SessionState::Idle;
         self.segments.clear();
         self.selected.clear();
@@ -1049,6 +1276,12 @@ pub fn live_delay_from_env() -> u32 {
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_LIVE_DELAY_MS)
+}
+
+/// Whether `reading` already contains an ASCII letter that could not be consumed as Japanese
+/// romaji (e.g. `'c'` in `"cまけ"` for `cmake`, `'s'` in `"るs"` for `rust`).
+fn has_romaji_break(reading: &str) -> bool {
+    reading.bytes().any(|b| b.is_ascii_alphabetic())
 }
 
 /// Whether `c` should enter temporary Latin/English input mode (Shift + ASCII letter).

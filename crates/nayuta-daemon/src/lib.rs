@@ -26,7 +26,9 @@ use nayuta_proto::{
     default_endpoint, endpoint_parent_dir, read_frame, to_name, write_frame, EngineStatus,
     Request, Response, SessionId, PROTOCOL_VERSION,
 };
-use nayuta_session::{live_delay_from_env, NullConverter, Session};
+use nayuta_session::{
+    auto_english_from_env, live_delay_from_env, AutoEnglishMode, NullConverter, Session,
+};
 
 mod signals;
 
@@ -54,6 +56,8 @@ pub struct DaemonConfig {
     pub live_ms: u32,
     /// ONNX Runtime intra-op thread count per session.
     pub intra_threads: Option<usize>,
+    /// Lowercase auto-English behavior (`auto` | `candidates` | `off`).
+    pub auto_english: AutoEnglishMode,
 }
 
 impl Default for DaemonConfig {
@@ -64,6 +68,7 @@ impl Default for DaemonConfig {
             data: None,
             live_ms: live_delay_from_env(),
             intra_threads: None,
+            auto_english: auto_english_from_env(),
         }
     }
 }
@@ -122,10 +127,11 @@ struct Shared {
     next_session: AtomicU64,
     shutdown: AtomicBool,
     live_ms: u32,
+    auto_english: AutoEnglishMode,
 }
 
 impl Shared {
-    fn new(live_ms: u32) -> Self {
+    fn new(live_ms: u32, auto_english: AutoEnglishMode) -> Self {
         Shared {
             engine: RwLock::new(None),
             status: AtomicU8::new(status_code(EngineStatus::Loading)),
@@ -133,6 +139,7 @@ impl Shared {
             next_session: AtomicU64::new(1),
             shutdown: AtomicBool::new(false),
             live_ms,
+            auto_english,
         }
     }
 
@@ -228,7 +235,7 @@ impl Shared {
             Request::Status => (self.status_response(), false),
             Request::CreateSession => {
                 let session_id = self.next_session.fetch_add(1, Ordering::SeqCst);
-                let session = Session::with_live_delay_ms(self.live_ms);
+                let session = Session::with_options(self.live_ms, self.auto_english);
                 self.sessions
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -424,7 +431,7 @@ impl DaemonServer {
             })?;
         tighten_socket_permissions(&config.socket);
 
-        let shared = Arc::new(Shared::new(config.live_ms));
+        let shared = Arc::new(Shared::new(config.live_ms, config.auto_english));
         let loader = start_engine_load(&shared, &config);
         tracing::info!(socket = %config.socket, "nayuta-daemon listening");
         Ok(DaemonServer {

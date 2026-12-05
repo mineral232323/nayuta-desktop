@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use nayuta_daemon::{install_signal_handlers, DaemonConfig, DaemonError, DaemonServer};
 use nayuta_proto::default_endpoint;
+use nayuta_session::AutoEnglishMode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,18 +34,34 @@ struct Cli {
     /// ONNX Runtime intra-op thread count per model session.
     #[arg(long, value_name = "N")]
     intra_threads: Option<usize>,
+    /// Lowercase auto-English mode (`auto`, `candidates`, or `off`).
+    #[arg(long, value_name = "MODE")]
+    auto_english: Option<String>,
 }
 
 fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
     let defaults = DaemonConfig::default();
+    let auto_english = match cli.auto_english.as_deref() {
+        Some(raw) => match AutoEnglishMode::parse(raw) {
+            Some(mode) => mode,
+            None => {
+                eprintln!(
+                    "nayuta-daemon: invalid --auto-english value `{raw}` (expected auto|candidates|off)"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => defaults.auto_english,
+    };
     let config = DaemonConfig {
         socket: cli.socket.unwrap_or_else(default_endpoint),
         assets: cli.assets,
         data: cli.data,
         live_ms: cli.live_ms.unwrap_or(defaults.live_ms),
         intra_threads: cli.intra_threads,
+        auto_english,
     };
 
     let server = match DaemonServer::bind(config) {

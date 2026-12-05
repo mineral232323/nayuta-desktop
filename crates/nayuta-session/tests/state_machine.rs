@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use nayuta_engine::{Converter, Segment as EngineSegment};
+use nayuta_engine::{Converter, EnglishWordList, Segment as EngineSegment};
 use nayuta_proto::{EngineStatus, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate};
-use nayuta_session::{RomajiState, Session, SessionState};
+use nayuta_session::{AutoEnglishMode, RomajiState, Session, SessionState};
 
 /// (context, reading, candidates, chosen) recorded by every `learn` call.
 type Learned = (String, String, Vec<String>, usize);
@@ -19,6 +19,7 @@ struct MockConverter {
     candidates: HashMap<String, Vec<String>>,
     /// reading → whole-sentence candidates
     sentences: HashMap<String, Vec<String>>,
+    english_words: Option<EnglishWordList>,
     learned: Mutex<Vec<Learned>>,
 }
 
@@ -27,6 +28,13 @@ impl MockConverter {
         let mut mock = MockConverter::default();
         mock.segmentations.insert(reading.to_string(), spec);
         mock
+    }
+
+    fn with_english(words: &[&str]) -> Self {
+        MockConverter {
+            english_words: Some(EnglishWordList::from_words(words)),
+            ..MockConverter::default()
+        }
     }
 
     fn learned(&self) -> Vec<Learned> {
@@ -83,6 +91,19 @@ impl Converter for MockConverter {
             candidates.to_vec(),
             chosen,
         ));
+    }
+
+    fn english_word(&self, word: &str) -> Option<String> {
+        self.english_words
+            .as_ref()
+            .and_then(|list| list.lookup(word))
+            .map(str::to_string)
+    }
+
+    fn has_english_prefix(&self, prefix: &str) -> bool {
+        self.english_words
+            .as_ref()
+            .is_some_and(|list| list.has_prefix(prefix))
     }
 }
 
@@ -798,4 +819,86 @@ fn segment_learning_uses_the_running_sentence_context() {
         learned[1].0, "前今日",
         "later segments see the confirmed prefix of the same sentence"
     );
+}
+
+#[test]
+fn auto_english_switches_to_latin_on_romaji_break_and_prefix_match() {
+    let converter = MockConverter::with_english(&["cmake", "rust", "rustup", "hello", "hit", "kit"]);
+    let mut session = Session::with_options(500, AutoEnglishMode::Auto);
+
+    // "cma" breaks romaji ('c' leaks) and matches prefix "cmake" → immediate LatinComposing.
+    let u = type_text(&mut session, "cmake", &converter, READY);
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    assert_eq!(span_texts(&u), vec!["cmake"]);
+    let commit = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(commit.commit_text.as_deref(), Some("cmake"));
+    assert_eq!(session.state(), SessionState::Idle);
+
+    // "rust" breaks on 's'+'t' → switches immediately, continuing "up" yields "rustup".
+    let u = type_text(&mut session, "rustup", &converter, READY);
+    assert_eq!(session.state(), SessionState::LatinComposing);
+    assert_eq!(span_texts(&u), vec!["rustup"]);
+    let commit = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(commit.commit_text.as_deref(), Some("rustup "));
+    assert_eq!(session.state(), SessionState::Idle);
+
+    // Japanese words whose prefixes are English ("hito" starts with "hit", "kitte" starts with
+    // "kit") must NEVER auto-switch because romaji did not break!
+    type_text(&mut session, "hito", &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "ひと");
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    type_text(&mut session, "kitte", &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きって");
+}
+
+#[test]
+fn auto_english_promotes_pending_consonant_word_on_space_and_respects_mode() {
+    let mut converter = MockConverter::with_english(&["git", "Git", "cmake", "home"]);
+    converter
+        .candidates
+        .insert("ほめ".to_string(), vec!["褒め".to_string()]);
+
+    // "git" has pending 't' (could still become ぎたー), so typing stays Composing,
+    // and pressing Space promotes it to English candidates.
+    let mut session = Session::with_options(500, AutoEnglishMode::Auto);
+    type_text(&mut session, "git", &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(span_texts(&u), vec!["git"]);
+    let commit = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(commit.commit_text.as_deref(), Some("git"));
+
+    // Pure-hiragana 4-char word ("home" = ほめ) keeps Japanese top-1, adds "home" as candidate.
+    type_text(&mut session, "home", &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    let cands: Vec<String> = u
+        .candidates
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.surface)
+        .collect();
+    assert_eq!(cands[0], "褒め");
+    assert!(cands.contains(&"home".to_string()));
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // Candidates mode keeps Composing on "cmake" and surfaces "cmake" first on Space.
+    let mut cand_session = Session::with_options(500, AutoEnglishMode::Candidates);
+    type_text(&mut cand_session, "cmake", &converter, READY);
+    assert_eq!(cand_session.state(), SessionState::Composing);
+    let u = send(&mut cand_session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(span_texts(&u), vec!["cmake"]);
+
+    // Off mode never auto-switches and does not promote "git" on Space.
+    let mut off_session = Session::with_options(500, AutoEnglishMode::Off);
+    type_text(&mut off_session, "cmake", &converter, READY);
+    assert_eq!(off_session.state(), SessionState::Composing);
+    // F10 still commits raw ASCII verbatim.
+    let f10 = send(&mut off_session, KeyEvent::plain(KeyCode::F10), &converter, READY);
+    assert_eq!(f10.commit_text.as_deref(), Some("cmake"));
 }

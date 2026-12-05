@@ -10,6 +10,7 @@ use crate::bert::{BertScorer, OnlineLearner, SpanRequest, SurfaceRefiner, MAX_RE
 use crate::bigram::BigramLM;
 use crate::dictionary::Dictionary;
 use crate::english::EnglishLexicon;
+use crate::english_words::EnglishWordList;
 use crate::error::{EngineError, Result};
 use crate::lattice::{
     apply_surface_refiner, build_lattice, build_refiner_span_candidates, build_segment_candidates,
@@ -44,6 +45,16 @@ pub trait Converter: Send + Sync {
     fn segments(&self, reading: &str, context: &str) -> Vec<Segment>;
     fn candidates_for(&self, reading: &str) -> Vec<String>;
     fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize);
+
+    /// Looks up an ASCII word in the English word list, returning its canonical spelling.
+    fn english_word(&self, _word: &str) -> Option<String> {
+        None
+    }
+
+    /// Whether any known English word starts with `prefix` (case-insensitive).
+    fn has_english_prefix(&self, _prefix: &str) -> bool {
+        false
+    }
 }
 
 /// Configuration for [`NayutaEngine`].
@@ -115,6 +126,7 @@ pub struct NayutaEngine {
     dictionary: Dictionary,
     bigram: Option<BigramLM>,
     english: Option<EnglishLexicon>,
+    english_words: EnglishWordList,
     user_dict: Mutex<UserDictionary>,
     vocab: CharVocab,
     scorer: Option<BertScorer>,
@@ -225,11 +237,15 @@ impl NayutaEngine {
         };
 
         let user_dict = UserDictionary::open(data_dir.join("user_dict.tsv"))?;
+        let user_en_words = data_dir.join("en_words.txt");
+        let english_words = EnglishWordList::build(english.as_ref(), Some(&user_en_words));
+        tracing::info!("english word list loaded: {} words", english_words.len());
 
         Ok(NayutaEngine {
             dictionary,
             bigram,
             english,
+            english_words,
             user_dict: Mutex::new(user_dict),
             vocab,
             scorer,
@@ -751,6 +767,14 @@ impl Converter for NayutaEngine {
 
     fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize) {
         self.learn_span(context, reading, candidates, chosen);
+    }
+
+    fn english_word(&self, word: &str) -> Option<String> {
+        self.english_words.lookup(word).map(str::to_string)
+    }
+
+    fn has_english_prefix(&self, prefix: &str) -> bool {
+        self.english_words.has_prefix(prefix)
     }
 }
 

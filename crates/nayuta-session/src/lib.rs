@@ -13,8 +13,8 @@ mod session;
 
 pub use romaji::{is_romaji_char, RomajiState};
 pub use session::{
-    live_delay_from_env, NullConverter, Segment, Session, SessionState, DEFAULT_LIVE_DELAY_MS,
-    DEFAULT_PAGE_SIZE, LIVE_DELAY_ENV,
+    auto_english_from_env, live_delay_from_env, AutoEnglishMode, NullConverter, Segment, Session,
+    SessionState, AUTO_ENGLISH_ENV, DEFAULT_LIVE_DELAY_MS, DEFAULT_PAGE_SIZE, LIVE_DELAY_ENV,
 };
 
 /// Crate version.

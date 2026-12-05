@@ -47,6 +47,7 @@ fn start(fixture: &Fixture) -> DaemonHandle {
         data: Some(fixture.data.clone()),
         live_ms: 500,
         intra_threads: Some(2),
+        ..DaemonConfig::default()
     };
     DaemonServer::bind(config).unwrap().spawn()
 }
@@ -201,6 +202,7 @@ fn a_second_daemon_on_the_same_socket_refuses_to_bind() {
         data: Some(fixture.data.clone()),
         live_ms: 500,
         intra_threads: None,
+        ..DaemonConfig::default()
     };
     let error = DaemonServer::bind(config).unwrap_err();
     assert!(matches!(error, DaemonError::AlreadyRunning(_)), "{error}");
@@ -343,6 +345,7 @@ fn socket_inside_a_preexisting_directory_keeps_its_permissions() {
         data: Some(data),
         live_ms: 500,
         intra_threads: None,
+        ..DaemonConfig::default()
     })
     .unwrap()
     .spawn();
@@ -377,6 +380,7 @@ fn socket_directly_in_the_system_temp_dir_binds() {
         data: Some(data.path().to_path_buf()),
         live_ms: 500,
         intra_threads: None,
+        ..DaemonConfig::default()
     })
     .expect("binding directly under the temp dir must not fail")
     .spawn();
