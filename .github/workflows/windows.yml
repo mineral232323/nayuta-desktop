@@ -43,6 +43,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-x64
+          workspaces: |
+            .
+            apps/nayuta-settings
 
       - name: Test core crates and the TSF text service
         # nayuta-ibus is Linux-only (zbus / D-Bus), so it is excluded on Windows.
@@ -136,8 +139,11 @@ jobs:
           $download = Join-Path $env:RUNNER_TEMP 'nayuta-apk'
           New-Item -ItemType Directory -Path $download -Force | Out-Null
 
-          # The APK is a zip; download it from the latest published release of the upstream repo.
-          gh release download --repo $repo --pattern '*.apk' --dir $download --clobber
+          # The APK is a zip; download it from the latest release (including pre-releases) of the upstream repo.
+          $latestTag = gh release list --repo $repo --limit 1 --json tagName -q '.[0].tagName'
+          if (-not $latestTag) { throw "no release found in $repo" }
+          Write-Host "Downloading APK from $repo ($latestTag)"
+          gh release download $latestTag --repo $repo --pattern '*.apk' --dir $download --clobber
           $apk = Get-ChildItem -LiteralPath $download -Filter '*.apk' |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $apk) { throw "no .apk found in the latest release of $repo" }
