@@ -58,6 +58,8 @@ fn kana_table() -> &'static HashMap<&'static str, &'static str> {
             ("sa", "さ"), ("si", "し"), ("shi", "し"), ("su", "す"), ("se", "せ"), ("so", "そ"),
             ("za", "ざ"), ("zi", "じ"), ("ji", "じ"), ("zu", "ず"), ("ze", "ぜ"), ("zo", "ぞ"),
             ("zya", "じゃ"), ("zyu", "じゅ"), ("zyo", "じょ"), ("zye", "じぇ"),
+            // c 行 (MS-IME / Google 日本語入力 / Mozc 互換)
+            ("ca", "か"), ("ci", "し"), ("cu", "く"), ("ce", "せ"), ("co", "こ"),
             // た行 / だ行
             ("ta", "た"), ("ti", "ち"), ("chi", "ち"), ("tu", "つ"), ("tsu", "つ"),
             ("te", "て"), ("to", "と"),
@@ -429,6 +431,26 @@ mod tests {
         let (out, state) = type_str("tch");
         assert_eq!(out, "");
         assert_eq!(state.pending(), "tch");
+    }
+
+    #[test]
+    fn c_row_matches_a_general_japanese_ime() {
+        assert_eq!(converted("ca"), "か");
+        assert_eq!(converted("ci"), "し");
+        assert_eq!(converted("cu"), "く");
+        assert_eq!(converted("ce"), "せ");
+        assert_eq!(converted("co"), "こ");
+        // A lone "c" still waits as the prefix of cha / cya.
+        let (out, state) = type_str("c");
+        assert_eq!(out, "");
+        assert_eq!(state.pending(), "c");
+        // Doubling "c" is a sokuon, and the c row completes the syllable after it.
+        assert_eq!(converted("cco"), "っこ");
+        assert_eq!(converted("ccha"), "っちゃ");
+        // The existing cha / cya rows keep winning over the new c row.
+        assert_eq!(converted("cha"), "ちゃ");
+        assert_eq!(converted("cya"), "ちゃ");
+        assert_eq!(converted("chotto"), "ちょっと");
     }
 
     #[test]

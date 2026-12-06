@@ -85,6 +85,7 @@ and make sure **Nayuta** is listed under *Keyboards*. Then:
 | `半角/全角` / `Alt` + `` ` `` | toggle Japanese input |
 | romaji | hiragana composition with live conversion |
 | `Space` | convert (or pick the next candidate) |
+| `Shift` + `Space` | pick the previous candidate |
 | `Enter` | commit |
 | `Esc` | cancel the composition |
 | `↑` `↓` / `1`–`9` / click | choose a candidate |

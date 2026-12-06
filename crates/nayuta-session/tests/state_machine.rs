@@ -303,6 +303,38 @@ fn space_enters_segment_conversion_and_enter_commits_and_learns() {
 }
 
 #[test]
+fn shift_space_steps_back_through_candidates() {
+    let converter = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string(), "京".to_string()], false),
+            (1, vec!["は".to_string(), "葉".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouha", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+
+    // Space moves forward ...
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(update.candidates.as_ref().unwrap().cursor, 1);
+    assert_eq!(span_texts(&update), vec!["京", "は"]);
+
+    // ... and Shift + Space moves back without leaving segment conversion.
+    let update = send_with_shift(&mut session, KeyCode::Space, true, &converter);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 0);
+    assert_eq!(update.candidates.as_ref().unwrap().cursor, 0);
+    assert_eq!(span_texts(&update), vec!["今日", "は"]);
+
+    // Wrapping backwards from the first candidate lands on the last one, like Up.
+    let update = send_with_shift(&mut session, KeyCode::Space, true, &converter);
+    assert_eq!(update.candidates.as_ref().unwrap().cursor, 1);
+    assert_eq!(span_texts(&update), vec!["京", "は"]);
+}
+
+#[test]
 fn shift_arrows_resize_the_focused_segment() {
     let mut converter = MockConverter::with_segments(
         "きょうは",

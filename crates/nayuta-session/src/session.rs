@@ -809,6 +809,11 @@ impl Session {
                 text.push(*c);
                 self.commit_ui(text, true)
             }
+            KeyCode::Space if shift => {
+                // Shift + Space walks back through the candidates like Up / PageUp.
+                self.cycle_candidate(false);
+                self.segment_ui(true)
+            }
             KeyCode::Space | KeyCode::Down | KeyCode::PageDown => {
                 self.cycle_candidate(true);
                 self.segment_ui(true)
