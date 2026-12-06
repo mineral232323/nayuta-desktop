@@ -62,6 +62,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; The bundle is flat except for assets\, which must keep its subdirectory layout
 ; (assets\dict\*, assets\model\*).
 Source: "{#BundleDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs restartreplace
+#if FileExists(AddBackslash(SourcePath) + "..\..\..\dist\vc_redist.x64.exe")
+Source: "..\..\..\dist\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+#endif
 
 [Icons]
 Name: "{group}\{#AppName} 設定"; Filename: "{app}\{#AppExeName}"
@@ -82,6 +85,11 @@ Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /grant ""*S-1-15-2-2:(OI)(C
 
 ; Register the in-process COM server / TSF profile.
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\{#TsfDllName}"""; Flags: runhidden waituntilterminated; StatusMsg: "テキストサービスを登録しています..."
+
+#if FileExists(AddBackslash(SourcePath) + "..\..\..\dist\vc_redist.x64.exe")
+; Install Microsoft Visual C++ 2015-2022 Redistributable (x64) required by MSVC binaries and onnxruntime.dll.
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; Flags: runhidden waituntilterminated; StatusMsg: "Visual C++ ランタイムをインストールしています..."
+#endif
 
 ; Start the daemon hidden and keep going: the installer must not wait for a long-running service.
 Filename: "{app}\{#DaemonExeName}"; Flags: runhidden nowait
