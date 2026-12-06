@@ -167,7 +167,7 @@ fi
 cat <<EOF
 
 Done. Restart the input method to unload the addon:
-  fcitx5-remote -r     (fcitx5)
+  fcitx5 -dr           (fcitx5)
   ibus-daemon -drx     (IBus)
 and remove "Nayuta" from the input method list if it is still listed there.
 EOF

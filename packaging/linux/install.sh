@@ -360,6 +360,24 @@ if pgrep -u "$(id -u)" -x nayuta-daemon >/dev/null 2>&1; then
   done
 fi
 
+# `fcitx5-remote -r` only reloads config and leaves the previous `nayuta.so` mapped in RAM.
+# When upgrading an installation whose addon path is currently loaded by the user's fcitx5,
+# replace the running fcitx5 daemon so it loads the new addon immediately.
+if [ "$WITH_FCITX5" -eq 1 ] && [ "$(id -u)" -ne 0 ] &&
+  command -v pgrep >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; then
+  fcitx5_needs_restart=0
+  for pid in $(pgrep -u "$(id -u)" -x fcitx5 2>/dev/null || true); do
+    if [ -r "/proc/$pid/maps" ] && grep -qF "$ADDON_DIR/nayuta.so" "/proc/$pid/maps"; then
+      fcitx5_needs_restart=1
+      break
+    fi
+  done
+  if [ "$fcitx5_needs_restart" -eq 1 ]; then
+    log "restarting fcitx5 to load the updated nayuta addon"
+    fcitx5 -dr </dev/null >/dev/null 2>&1 || true
+  fi
+fi
+
 # Report legacy files that would shadow this installation (they win or lose depending on order).
 for legacy in /usr/lib/fcitx5/nayuta.so /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so \
   /usr/share/fcitx5/addon/nayuta.conf; do
@@ -388,7 +406,7 @@ Nayuta is installed into $PREFIX.
 
 Next steps:
   1. fcitx5: restart it, then add "Nayuta" in the input method list
-       fcitx5-remote -r            (or log out and back in)
+       fcitx5 -dr                  (or log out and back in)
        fcitx5-configtool           -> Add input method -> Nayuta
   2. IBus:   ibus-daemon -drx && ibus-setup   -> Add input method -> Japanese -> Nayuta
   3. Settings app: nayuta-settings

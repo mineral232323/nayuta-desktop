@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::NayutaConfig;
 
 /// Version of the wire protocol. Sent in [`Request::Hello`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest accepted `postcard` payload, in bytes. Larger frames are rejected and the connection
 /// dropped.

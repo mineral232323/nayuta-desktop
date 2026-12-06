@@ -180,7 +180,7 @@ if [ "$1" = "configure" ]; then
 
 Nayuta has been installed.
 
-  fcitx5: restart it (fcitx5-remote -r) and add "Nayuta" in fcitx5-configtool.
+  fcitx5: restart it (fcitx5 -dr) and add "Nayuta" in fcitx5-configtool.
   IBus:   run `ibus-daemon -drx`, then add Japanese -> Nayuta in ibus-setup.
   Settings: nayuta-settings
   Uninstall: apt remove nayuta   (add --purge to also delete user data)

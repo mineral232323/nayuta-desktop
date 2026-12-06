@@ -493,8 +493,19 @@ fn reload_linux_ime_processes() {
         }) {
             let _ = client.shutdown();
         }
-        if is_process_running("fcitx5") && has_command("fcitx5-remote") {
-            let _ = Command::new("fcitx5-remote").arg("-r").status();
+        if is_process_running("fcitx5") {
+            // `fcitx5-remote -r` only reloads config and keeps the old `nayuta.so` mapped in RAM;
+            // replace the daemonized fcitx5 process (`-dr`) so it dlopens the updated addon.
+            if has_command("fcitx5") {
+                let _ = Command::new("fcitx5")
+                    .arg("-dr")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            } else if has_command("fcitx5-remote") {
+                let _ = Command::new("fcitx5-remote").arg("-r").status();
+            }
         }
         if is_process_running("ibus-daemon") && has_command("ibus-daemon") {
             let _ = Command::new("ibus-daemon").arg("-drx").status();
