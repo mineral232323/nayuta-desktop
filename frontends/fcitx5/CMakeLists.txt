@@ -71,13 +71,22 @@ set_target_properties(nayuta PROPERTIES
   POSITION_INDEPENDENT_CODE ON
 )
 
-# Install destinations. fcitx5 puts addons in <prefix>/lib/fcitx5 and the definitions in
+# Install destinations. fcitx5 puts addons under the library directory (Arch/Fedora:
+# <prefix>/lib/fcitx5, Debian/Ubuntu: <prefix>/lib/<multiarch>/fcitx5) and the definitions in
 # <prefix>/share/fcitx5/{addon,inputmethod}; both are overridable for custom prefixes.
+#
+# The addon directory must match the one fcitx5 itself loads modules from, otherwise the addon
+# definition resolves but the module is never found, so it is derived from pkg-config's libdir
+# rather than hard-coded to <prefix>/lib.
 pkg_get_variable(FCITX5_PREFIX Fcitx5Core prefix)
 if(NOT FCITX5_PREFIX)
   set(FCITX5_PREFIX "/usr")
 endif()
-set(FCITX5_ADDON_DIR "${FCITX5_PREFIX}/lib/fcitx5"
+pkg_get_variable(FCITX5_LIBDIR Fcitx5Core libdir)
+if(NOT FCITX5_LIBDIR)
+  set(FCITX5_LIBDIR "${FCITX5_PREFIX}/lib")
+endif()
+set(FCITX5_ADDON_DIR "${FCITX5_LIBDIR}/fcitx5"
     CACHE PATH "fcitx5 addon module directory")
 set(FCITX5_DATA_DIR "${FCITX5_PREFIX}/share/fcitx5"
     CACHE PATH "fcitx5 data directory")

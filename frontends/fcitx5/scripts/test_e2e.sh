@@ -6,7 +6,7 @@
 # `fcitx::Instance`, sends `k y o u Space Return` and friends, and asserts on the resulting
 # preedit / candidate window / committed text. Everything is isolated: the addon directory, the
 # XDG config/data/cache/runtime directories and the daemon socket live under target/e2e-fcitx5,
-# and bwrap is used to make the built module visible as /usr/lib/fcitx5 without touching the
+# and bwrap is used to make the built module visible as $FCITX5_ADDON_DIR without touching the
 # user's installation.
 #
 # Usage:
@@ -107,6 +107,10 @@ done
 # Prerequisites
 # ---------------------------------------------------------------------------
 section "prerequisites"
+# fcitx5's addon module directory is <libdir>/fcitx5: /usr/lib/fcitx5 on Arch and Fedora,
+# /usr/lib/x86_64-linux-gnu/fcitx5 on Debian and Ubuntu.
+FCITX5_ADDON_DIR="$(pkg-config --variable=libdir Fcitx5Core 2>/dev/null || echo /usr/lib)/fcitx5"
+
 missing=()
 for tool in bwrap g++ pkg-config cmake timeout nm nproc; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
@@ -114,7 +118,8 @@ done
 for pc in Fcitx5Core Fcitx5Utils Fcitx5Module; do
   pkg-config --exists "$pc" 2>/dev/null || missing+=("$pc.pc")
 done
-[ -f /usr/lib/fcitx5/libtestfrontend.so ] || missing+=("/usr/lib/fcitx5/libtestfrontend.so")
+[ -f "$FCITX5_ADDON_DIR/libtestfrontend.so" ] ||
+  missing+=("$FCITX5_ADDON_DIR/libtestfrontend.so (fcitx5-modules / fcitx5 package)")
 [ -d "$ROOT/assets/dict" ] || missing+=("assets (scripts/setup_assets.sh)")
 [ -f "$ROOT/target/debug/nayuta-daemon" ] || missing+=("target/debug/nayuta-daemon (cargo build)")
 
@@ -187,9 +192,10 @@ mkdir -p "$WORK/lib" "$WORK/bin" "$WORK/cfg/fcitx5" \
   "$WORK/share-addon" "$WORK/share-inputmethod" "$LOGS"
 chmod 700 "$WORK/run"
 
-# /usr/lib/fcitx5 is copied (hardlinks when possible) and only the addon module is replaced, so
+# $FCITX5_ADDON_DIR is copied (hardlinks when possible) and only the addon module is replaced, so
 # the user's installation is never modified.
-cp -al /usr/lib/fcitx5/. "$WORK/lib/" 2>/dev/null || cp -a /usr/lib/fcitx5/. "$WORK/lib/"
+cp -al "$FCITX5_ADDON_DIR/." "$WORK/lib/" 2>/dev/null ||
+  cp -a "$FCITX5_ADDON_DIR/." "$WORK/lib/"
 cp "$ADDON_SO" "$WORK/lib/nayuta.so"
 cp "$CONF" "$WORK/data/fcitx5/addon/nayuta.conf"
 cp "$TESTFRONTEND_CONF" "$WORK/data/fcitx5/addon/testfrontend.conf"
@@ -237,7 +243,7 @@ ok "nayuta-daemon listening on ${SOCKET#$ROOT/} (pid $DAEMON_PID)"
 section "headless fcitx5 + addon"
 HARNESS_ARGS=(
   bwrap --dev-bind / /
-  --bind "$WORK/lib" /usr/lib/fcitx5
+  --bind "$WORK/lib" "$FCITX5_ADDON_DIR"
   --bind "$WORK/share-addon" /usr/share/fcitx5/addon
   --bind "$WORK/share-inputmethod" /usr/share/fcitx5/inputmethod
   --setenv XDG_CONFIG_HOME "$WORK/cfg"

@@ -44,6 +44,18 @@ fn platform_candidates() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "linux")]
     {
+        // Prefix-relative layout written by the `.deb` and by `install.sh` (both put the runtime
+        // in `<prefix>/lib/nayuta` next to the binaries in `<prefix>/bin`),
+        // so a `~/.local` or `/usr/local` install also finds it without env vars.
+        if let Some(bin_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        {
+            if let Some(prefix) = bin_dir.parent() {
+                out.push(prefix.join("lib/nayuta/libonnxruntime.so"));
+                out.push(prefix.join("lib/nayuta/libonnxruntime.so.1.31.1"));
+            }
+        }
         out.push(PathBuf::from("/usr/lib/nayuta/libonnxruntime.so"));
         out.push(PathBuf::from("/usr/lib/nayuta/libonnxruntime.so.1.31.1"));
     }
@@ -69,9 +81,10 @@ fn existing_candidate(path: &std::path::Path) -> Option<PathBuf> {
 
 /// Discovers the ONNX Runtime dynamic library.
 ///
-/// Order: `ORT_DYLIB_PATH` → platform package paths (Linux:
-/// `/usr/lib/nayuta/libonnxruntime.so`, `/usr/lib/nayuta/libonnxruntime.so.1.31.1`) →
-/// executable directory → plain [`SYSTEM_DYLIB`] (resolved by the dynamic loader).
+/// Order: `ORT_DYLIB_PATH` → platform package paths (Linux: `<prefix>/lib/nayuta/libonnxruntime.so`
+/// for a prefix install, `/usr/lib/nayuta/libonnxruntime.so`,
+/// `/usr/lib/nayuta/libonnxruntime.so.1.31.1`) → executable directory → plain [`SYSTEM_DYLIB`]
+/// (resolved by the dynamic loader).
 pub fn onnx_runtime_library_path() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("ORT_DYLIB_PATH") {
         let path = PathBuf::from(explicit);
