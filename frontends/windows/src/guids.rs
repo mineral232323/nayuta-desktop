@@ -92,6 +92,19 @@ pub const GUID_NAYUTA_LANGBAR_ITEM: RawGuid = RawGuid {
 /// Japanese (Japan) Windows LANGID (`MAKELANGID(LANG_JAPANESE, SUBLANG_DEFAULT)`).
 pub const LANGID_JAPANESE: u16 = 0x0411;
 
+/// Derives a deterministic TSF `PreserveKey` GUID for `(vk, tf_modifiers)`.
+///
+/// Uses `data4[7] = 0x30` so preserved-key GUIDs stay disjoint from the fixed COM, profile,
+/// display-attribute, and language-bar GUIDs above, while remaining stable across reloads.
+pub const fn preserved_key_guid(vk: u16, tf_modifiers: u32) -> RawGuid {
+    RawGuid {
+        data1: 0x8C4D_3B2A ^ (tf_modifiers << 16),
+        data2: (tf_modifiers & 0xFFFF) as u16,
+        data3: vk,
+        data4: [0x9B, 0x3C, 0x7D, 0x2E, 0x5F, 0x1A, 0x4B, 0x30],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +131,25 @@ mod tests {
             CLSID_NAYUTA_TEXT_SERVICE.to_registry_string(),
             "{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B01}"
         );
+    }
+
+    #[test]
+    fn preserved_key_guids_are_distinct_from_fixed_guids_and_each_other() {
+        let ctrl_space = preserved_key_guid(0x20, 0x0002);
+        let alt_space = preserved_key_guid(0x20, 0x0001);
+        let ctrl_tab = preserved_key_guid(0x09, 0x0002);
+        assert_ne!(ctrl_space, alt_space);
+        assert_ne!(ctrl_space, ctrl_tab);
+        assert_ne!(alt_space, ctrl_tab);
+        for fixed in [
+            CLSID_NAYUTA_TEXT_SERVICE,
+            GUID_NAYUTA_PROFILE,
+            GUID_DISPLAY_ATTR_INPUT,
+            GUID_DISPLAY_ATTR_SELECTED,
+            GUID_DISPLAY_ATTR_AMBIGUOUS,
+            GUID_NAYUTA_LANGBAR_ITEM,
+        ] {
+            assert_ne!(ctrl_space, fixed);
+        }
     }
 }

@@ -26,11 +26,11 @@
 //! daemon must never make typing stop working, and must never make Japanese input unreachable
 //! (a keymap is total by construction — see [`Keymap::repair`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nayuta_client::{ClientConfig, NayutaClient};
 use nayuta_proto::exclusion::AppExclusions;
@@ -72,6 +72,7 @@ pub struct CachedSettings {
 #[derive(Debug, Clone)]
 pub struct KeymapCache {
     inner: Arc<RwLock<CachedSettings>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl KeymapCache {
@@ -81,6 +82,7 @@ impl KeymapCache {
     pub fn new() -> Self {
         KeymapCache {
             inner: Arc::new(RwLock::new(CachedSettings::default())),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -91,6 +93,7 @@ impl KeymapCache {
                 keymap,
                 ..CachedSettings::default()
             })),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -98,7 +101,13 @@ impl KeymapCache {
     pub fn with_settings(settings: CachedSettings) -> Self {
         KeymapCache {
             inner: Arc::new(RwLock::new(settings)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Monotonic counter bumped whenever the cached keymap or exclusions change.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// The keymap to use for the next keystroke.
@@ -142,6 +151,7 @@ impl KeymapCache {
             return false;
         }
         *guard = settings;
+        self.generation.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -171,6 +181,16 @@ impl KeymapCache {
     /// `Deactivate`, so no thread outlives the service. A failed spawn is logged and ignored —
     /// the cache then simply keeps whatever it holds.
     pub fn spawn_refresh(&self, config: ClientConfig) -> Option<RefreshHandle> {
+        self.spawn_refresh_with_notify(config, None)
+    }
+
+    /// Starts the background refresh thread, invoking `on_change` off-thread whenever the cached
+    /// keymap or exclusion list updates.
+    pub fn spawn_refresh_with_notify(
+        &self,
+        config: ClientConfig,
+        on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<RefreshHandle> {
         let cache = self.clone();
         let stop = StopFlag::new();
         let stop_for_thread = stop.clone();
@@ -184,7 +204,12 @@ impl KeymapCache {
                 // The typing path owns auto-spawn; a refresh must never start a daemon on its own
                 // (that would make a keystroke-less host spawn processes in the background).
                 connect_config.auto_spawn = false;
-                refresh_loop(&cache, connect_config, &stop_for_thread);
+                refresh_loop(
+                    &cache,
+                    connect_config,
+                    &stop_for_thread,
+                    on_change.as_deref(),
+                );
                 // Announces that the thread is done, so `shutdown` can wait with a bound.
                 let _ = done_tx.send(());
             });
@@ -208,24 +233,57 @@ impl Default for KeymapCache {
     }
 }
 
-/// Stop flag shared with the refresh thread.
+#[derive(Debug, Default)]
+struct FlagState {
+    stopped: bool,
+    refresh_requested: bool,
+}
+
+#[derive(Debug, Default)]
+struct FlagInner {
+    state: Mutex<FlagState>,
+    wake: Condvar,
+}
+
+/// Stop and immediate-refresh flag shared with the refresh thread.
 #[derive(Debug, Clone)]
-pub struct StopFlag(Arc<AtomicBool>);
+pub struct StopFlag(Arc<FlagInner>);
 
 impl StopFlag {
     /// A flag that is not yet set.
     pub fn new() -> Self {
-        StopFlag(Arc::new(AtomicBool::new(false)))
+        StopFlag(Arc::new(FlagInner::default()))
     }
 
-    /// Asks the thread to stop; it finishes its current sleep or request, then exits.
+    /// Asks the thread to stop; it wakes immediately from any wait and exits.
     pub fn stop(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stopped = true;
+        self.0.wake.notify_all();
+    }
+
+    /// Wakes the thread immediately to re-fetch settings (for example on window focus).
+    pub fn trigger_refresh(&self) {
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.refresh_requested = true;
+        self.0.wake.notify_all();
     }
 
     /// Whether a stop was requested.
     pub fn is_stopped(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stopped
     }
 }
 
@@ -244,6 +302,11 @@ pub struct RefreshHandle {
 }
 
 impl RefreshHandle {
+    /// Requests an immediate background refresh without blocking the caller.
+    pub fn trigger(&self) {
+        self.stop.trigger_refresh();
+    }
+
     /// Stops the thread and waits up to [`SHUTDOWN_GRACE`] for it.
     ///
     /// Called from `Deactivate`, which runs on the host's UI thread while the user switches
@@ -285,7 +348,12 @@ impl Drop for RefreshHandle {
 ///
 /// Kept as a free function so a test can drive it with a short interval instead of spawning a real
 /// thread, and so the loop has no hidden state of its own.
-fn refresh_loop(cache: &KeymapCache, config: ClientConfig, stop: &StopFlag) {
+fn refresh_loop(
+    cache: &KeymapCache,
+    config: ClientConfig,
+    stop: &StopFlag,
+    on_change: Option<&(dyn Fn() + Send + Sync)>,
+) {
     let mut attempt = 0u32;
     while !stop.is_stopped() {
         match NayutaClient::connect(config.clone()) {
@@ -293,6 +361,9 @@ fn refresh_loop(cache: &KeymapCache, config: ClientConfig, stop: &StopFlag) {
                 attempt = 0;
                 if cache.refresh_from(&mut client) {
                     log_settings_refresh(cache);
+                    if let Some(notify) = on_change {
+                        notify();
+                    }
                 }
                 // Keep the connection open for the next cycle instead of reconnecting: the daemon
                 // allows several connections, but one per minute per host would be wasteful.
@@ -302,12 +373,17 @@ fn refresh_loop(cache: &KeymapCache, config: ClientConfig, stop: &StopFlag) {
                     }
                     if cache.refresh_from(&mut client) {
                         log_settings_refresh(cache);
+                        if let Some(notify) = on_change {
+                            notify();
+                        }
                     }
                 }
             }
             Err(error) => {
                 // Back off gently: 1 s, 2 s, 4 s, … capped at the refresh interval, so a host that
-                // stays up without a daemon does not spin on connection attempts.
+                // stays up without a daemon does not spin on connection attempts. An explicit
+                // `trigger_refresh()` (e.g. focus gain after settings launched the daemon) wakes
+                // early and retries immediately.
                 attempt = attempt.saturating_add(1);
                 let backoff = backoff_delay(attempt);
                 tracing::debug!(
@@ -340,23 +416,37 @@ fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_secs(seconds.min(REFRESH_INTERVAL.as_secs()))
 }
 
-/// Sleeps for `delay` in short slices; returns `true` when a stop was requested instead.
-///
-/// A plain `sleep` would make `Deactivate` wait up to a full minute for the thread to notice the
-/// stop flag, which shows up as a visible hitch when a user switches applications.
+/// Waits up to `delay`, returning early if a stop or refresh was requested; returns `true` when
+/// stopping.
 fn sleep_unless_stopped(delay: Duration, stop: &StopFlag) -> bool {
-    /// Granularity of the stop check.
-    const SLICE: Duration = Duration::from_millis(100);
-    let mut remaining = delay;
-    while !remaining.is_zero() {
-        if stop.is_stopped() {
+    let deadline = Instant::now() + delay;
+    let mut guard = stop
+        .0
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if guard.stopped {
             return true;
         }
-        let slice = remaining.min(SLICE);
-        std::thread::sleep(slice);
-        remaining -= slice;
+        if guard.refresh_requested {
+            guard.refresh_requested = false;
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, result) = stop
+            .0
+            .wake
+            .wait_timeout(guard, deadline.saturating_duration_since(now))
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next;
+        if result.timed_out() && !guard.stopped && !guard.refresh_requested {
+            return false;
+        }
     }
-    stop.is_stopped()
 }
 
 #[cfg(test)]
@@ -386,11 +476,33 @@ mod tests {
     #[test]
     fn store_reports_only_actual_changes() {
         let cache = KeymapCache::new();
+        assert_eq!(cache.generation(), 0);
         assert!(!cache.store(Keymap::default()));
+        assert_eq!(cache.generation(), 0);
         let custom = keymap_with_ctrl_space();
         assert!(cache.store(custom.clone()));
+        assert_eq!(cache.generation(), 1);
         assert_eq!(cache.current(), custom);
         assert!(!cache.store(custom));
+        assert_eq!(cache.generation(), 1);
+    }
+
+    #[test]
+    fn trigger_refresh_wakes_sleep_immediately() {
+        let stop = StopFlag::new();
+        let wake = stop.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            wake.trigger_refresh();
+        });
+        let started = std::time::Instant::now();
+        let stopped = sleep_unless_stopped(Duration::from_secs(30), &stop);
+        thread.join().expect("trigger thread");
+        assert!(!stopped);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "trigger_refresh must wake the wait promptly"
+        );
     }
 
     #[test]
@@ -547,7 +659,8 @@ mod tests {
         };
         let stop = StopFlag::new();
         let stop_for_loop = stop.clone();
-        let thread = std::thread::spawn(move || refresh_loop(&cache, config, &stop_for_loop));
+        let thread =
+            std::thread::spawn(move || refresh_loop(&cache, config, &stop_for_loop, None));
         std::thread::sleep(Duration::from_millis(150));
         stop.stop();
         let started = std::time::Instant::now();

@@ -16,6 +16,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use nayuta_proto::keymap::Action;
 use nayuta_proto::{KeyCode, KeyEvent, Modifiers, UiUpdate};
@@ -44,7 +45,9 @@ use windows::Win32::UI::TextServices::{
     ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItemMgr, ITfSource,
     ITfTextInputProcessor, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
     ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+    TF_CONVERSIONMODE_ALPHANUMERIC, TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE,
+    TF_CONVERSIONMODE_ROMAN, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_PRESERVEDKEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
@@ -63,6 +66,13 @@ use crate::keys;
 use crate::langbar::{LangBarActions, LangBarHandle};
 use crate::timer::LiveTimer;
 
+/// A preserved key currently registered with `ITfKeystrokeMgr::PreserveKey`.
+struct PreservedBinding {
+    guid: GUID,
+    prekey: TF_PRESERVEDKEY,
+    action: Action,
+}
+
 /// Mutable state of one activated text service instance.
 struct ServiceState {
     thread_mgr: Option<ITfThreadMgr>,
@@ -78,6 +88,12 @@ struct ServiceState {
     keymap: KeymapCache,
     /// Background keymap refresher, alive while this service is activated.
     keymap_refresh: Option<RefreshHandle>,
+    /// Active `PreserveKey` registrations on `keystroke_mgr`.
+    preserved_keys: Vec<PreservedBinding>,
+    /// `KeymapCache::generation()` that `preserved_keys` currently mirrors.
+    preserved_generation: u64,
+    /// Whether `preserved_keys` were cleared because the focused app is excluded.
+    preserved_excluded: bool,
     /// Focused window and its process, so an excluded application is never taken over.
     focused_app: FocusedApp,
     /// Whether `open` was forced off because the focused application is excluded.
@@ -114,6 +130,9 @@ impl ServiceState {
             open: true,
             keymap: load_keymap(),
             keymap_refresh: None,
+            preserved_keys: Vec::new(),
+            preserved_generation: u64::MAX,
+            preserved_excluded: false,
             focused_app: FocusedApp::new(),
             excluded_suppression: false,
             client: TsfClient::for_module(),
@@ -251,12 +270,28 @@ impl NayutaTextService {
 
         state.window = CandidateWindow::new();
         let weak = Rc::downgrade(&self.state);
-        state.timer = LiveTimer::new(Rc::new(move || live_timer_fired(&weak)));
+        let notify_weak = Rc::downgrade(&self.state);
+        let timer = LiveTimer::with_notify(
+            Rc::new(move || live_timer_fired(&weak)),
+            Some(Rc::new(move || sync_preserved_keys_from_weak(&notify_weak))),
+        );
+        let notifier = timer.as_ref().map(LiveTimer::notifier);
+        state.timer = timer;
 
         // The keymap lives in the daemon (an AppContainer host cannot read `config.toml`), so
-        // start the refresher here: one request now, then one per minute until deactivate.
-        let keymap_refresh = state.keymap.spawn_refresh(state.client.config().clone());
+        // start the refresher here: one request now, then on focus gain or every 60 s until
+        // deactivate. When the background thread sees a new keymap it posts to the STA window so
+        // `PreserveKey` registrations update before the next keystroke.
+        let on_change: Option<Arc<dyn Fn() + Send + Sync>> = notifier.map(|notifier| {
+            let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || notifier.notify());
+            cb
+        });
+        let keymap_refresh = state
+            .keymap
+            .spawn_refresh_with_notify(state.client.config().clone(), on_change);
         state.keymap_refresh = keymap_refresh;
+        let (excluded, _) = exclusion_gate(&mut state);
+        sync_preserved_keys(&mut state, excluded);
 
         let langbar = add_langbar(&mut state, thread_mgr, &shared);
         tracing::info!(
@@ -276,6 +311,11 @@ impl NayutaTextService {
         let Ok(mut state) = self.state.try_borrow_mut() else {
             return Ok(());
         };
+        // Stop the refresher before tearing down the timer window or client, so it never posts
+        // into a destroyed window or uses a half-closed daemon connection.
+        if let Some(handle) = state.keymap_refresh.take() {
+            handle.shutdown();
+        }
         state.composition = None;
         if let Some(timer) = &mut state.timer {
             timer.destroy();
@@ -296,13 +336,9 @@ impl NayutaTextService {
         if let Some((source, cookie)) = state.thread_event_source.take() {
             let _ = unsafe { source.UnadviseSink(cookie) };
         }
+        unpreserve_all(&mut state);
         if let Some(keystroke_mgr) = state.keystroke_mgr.take() {
             let _ = unsafe { keystroke_mgr.UnadviseKeyEventSink(state.client_id) };
-        }
-        // Stop the refresher before the client is torn down, so it never sees a half-closed
-        // daemon connection.
-        if let Some(handle) = state.keymap_refresh.take() {
-            handle.shutdown();
         }
         state.client.shutdown();
         // Break the reference cycles this object holds on itself.
@@ -377,6 +413,9 @@ impl ITfThreadMgrEventSink_Impl for NayutaTextService_Impl {
         if pdimfocus.is_null() || !pdimprevfocus.is_null() {
             focus_out(&self.state);
         }
+        if !pdimfocus.is_null() {
+            focus_in_refresh(&self.state);
+        }
         Ok(())
     }
 
@@ -391,7 +430,9 @@ impl ITfThreadMgrEventSink_Impl for NayutaTextService_Impl {
 
 impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
-        if !fforeground.as_bool() {
+        if fforeground.as_bool() {
+            focus_in_refresh(&self.state);
+        } else {
             focus_out(&self.state);
         }
         Ok(())
@@ -403,38 +444,47 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> Result<BOOL> {
-        let Ok(mut state) = self.state.try_borrow_mut() else {
-            tracing::debug!("OnTestKeyDown: state borrowed; passing key through");
-            return Ok(FALSE);
+        let (eat, notify_sinks) = {
+            let Ok(mut state) = self.state.try_borrow_mut() else {
+                tracing::debug!("OnTestKeyDown: state borrowed; passing key through");
+                return Ok(FALSE);
+            };
+            // An excluded application (game, remote desktop, editor with its own completion) gets
+            // every key verbatim, including the mode keys: the user asked us not to interfere.
+            let (excluded, notify_sinks) = exclusion_gate(&mut state);
+            sync_preserved_keys(&mut state, excluded);
+            if excluded {
+                (false, notify_sinks)
+            } else {
+                let vk = virtual_key(wparam);
+                let modifiers = current_modifiers();
+                let translated = translated_char(vk);
+                // One read-lock acquisition, then pure functions: the key path must stay
+                // allocation-free and must not touch the refresh thread's state beyond this snapshot.
+                let keymap = state.keymap.current();
+                let eat = keys::should_eat_key(
+                    &keymap,
+                    vk,
+                    translated,
+                    modifiers,
+                    state.open,
+                    state.composition.is_some(),
+                );
+                tracing::debug!(
+                    vk = format_args!("{vk:#04x}"),
+                    ?modifiers,
+                    translated = ?translated,
+                    open = state.open,
+                    composing = state.composition.is_some(),
+                    eat,
+                    "OnTestKeyDown"
+                );
+                (eat, notify_sinks)
+            }
         };
-        // An excluded application (game, remote desktop, editor with its own completion) gets
-        // every key verbatim, including the mode keys: the user asked us not to interfere.
-        if exclusion_gate(&mut state) {
-            return Ok(FALSE);
+        if notify_sinks.is_some() {
+            crate::langbar::notify_update(notify_sinks.as_ref());
         }
-        let vk = virtual_key(wparam);
-        let modifiers = current_modifiers();
-        let translated = translated_char(vk);
-        // One read-lock acquisition, then pure functions: the key path must stay allocation-free
-        // and must not touch the refresh thread's state beyond this snapshot.
-        let keymap = state.keymap.current();
-        let eat = keys::should_eat_key(
-            &keymap,
-            vk,
-            translated,
-            modifiers,
-            state.open,
-            state.composition.is_some(),
-        );
-        tracing::debug!(
-            vk = format_args!("{vk:#04x}"),
-            ?modifiers,
-            translated = ?translated,
-            open = state.open,
-            composing = state.composition.is_some(),
-            eat,
-            "OnTestKeyDown"
-        );
         Ok(BOOL::from(eat))
     }
 
@@ -449,15 +499,9 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
 
     fn OnKeyDown(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         let context = match pic.cloned() {
-            Some(context) => context,
+            Some(context) => Some(context),
             None => match self.state.try_borrow() {
-                Ok(state) => match state.context.clone() {
-                    Some(context) => context,
-                    None => {
-                        tracing::debug!("OnKeyDown: no context; passing key through");
-                        return Ok(FALSE);
-                    }
-                },
+                Ok(state) => state.context.clone(),
                 Err(_) => {
                     tracing::debug!("OnKeyDown: state borrowed; passing key through");
                     return Ok(FALSE);
@@ -467,16 +511,22 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         let vk = virtual_key(wparam);
         // The exclusion gate mutates the cache (one lookup per focus change), so it needs a
         // mutable borrow before the decision borrow below.
-        match self.state.try_borrow_mut() {
+        let (excluded, notify_sinks) = match self.state.try_borrow_mut() {
             Ok(mut state) => {
-                if exclusion_gate(&mut state) {
-                    return Ok(FALSE);
-                }
+                let (excluded, notify_sinks) = exclusion_gate(&mut state);
+                sync_preserved_keys(&mut state, excluded);
+                (excluded, notify_sinks)
             }
             Err(_) => {
                 tracing::debug!("OnKeyDown: state borrowed; passing key through");
                 return Ok(FALSE);
             }
+        };
+        if notify_sinks.is_some() {
+            crate::langbar::notify_update(notify_sinks.as_ref());
+        }
+        if excluded {
+            return Ok(FALSE);
         }
         let modifiers = current_modifiers();
         let translated = translated_char(vk);
@@ -517,7 +567,7 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
                 ?action,
                 "IME mode key"
             );
-            apply_toggle_action(&self.state, Some(&context), action);
+            apply_toggle_action(&self.state, context.as_ref(), action);
             return Ok(TRUE);
         }
 
@@ -533,6 +583,10 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         if !eat {
             return Ok(FALSE);
         }
+        let Some(context) = context else {
+            tracing::debug!("OnKeyDown: no context; passing key through");
+            return Ok(FALSE);
+        };
         let Some(key) = keys::translate_vk(vk, translated, modifiers) else {
             tracing::debug!(
                 vk = format_args!("{vk:#04x}"),
@@ -589,8 +643,40 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         Ok(FALSE)
     }
 
-    fn OnPreservedKey(&self, _pic: Ref<'_, ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
-        Ok(FALSE)
+    fn OnPreservedKey(&self, pic: Ref<'_, ITfContext>, rguid: *const GUID) -> Result<BOOL> {
+        if rguid.is_null() {
+            return Ok(FALSE);
+        }
+        let guid = unsafe { *rguid };
+        let (notify_sinks, matched) = match self.state.try_borrow_mut() {
+            Ok(mut state) => {
+                let (excluded, notify_sinks) = exclusion_gate(&mut state);
+                sync_preserved_keys(&mut state, excluded);
+                if excluded {
+                    (notify_sinks, None)
+                } else {
+                    let matched = state
+                        .preserved_keys
+                        .iter()
+                        .find(|entry| entry.guid == guid)
+                        .map(|entry| {
+                            let context = pic.cloned().or_else(|| state.context.clone());
+                            (context, entry.action, state.open, state.composition.is_some())
+                        });
+                    (notify_sinks, matched)
+                }
+            }
+            Err(_) => return Ok(FALSE),
+        };
+        if notify_sinks.is_some() {
+            crate::langbar::notify_update(notify_sinks.as_ref());
+        }
+        let Some((context, action, open, composing)) = matched else {
+            return Ok(FALSE);
+        };
+        tracing::info!(open, composing, ?action, "IME preserved mode key");
+        apply_toggle_action(&self.state, context.as_ref(), action);
+        Ok(TRUE)
     }
 }
 
@@ -972,6 +1058,113 @@ fn focus_out(state: &Rc<RefCell<ServiceState>>) {
     state.focused_app.invalidate();
 }
 
+/// Wakes the background settings refresher on focus gain and syncs preserved keys and mode.
+fn focus_in_refresh(state: &Rc<RefCell<ServiceState>>) {
+    let notify_sinks = {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return;
+        };
+        state.focused_app.invalidate();
+        if let Some(handle) = &state.keymap_refresh {
+            handle.trigger();
+        }
+        let mut notify_sinks = None;
+        if let Some(comp_open) = read_compartment_open(&state) {
+            if comp_open != state.open {
+                state.open = comp_open;
+                notify_sinks = state.langbar.as_ref().map(|bar| bar.sinks.clone());
+            }
+        }
+        let (excluded, gate_sinks) = exclusion_gate(&mut state);
+        sync_preserved_keys(&mut state, excluded);
+        gate_sinks.or(notify_sinks)
+    };
+    if notify_sinks.is_some() {
+        crate::langbar::notify_update(notify_sinks.as_ref());
+    }
+}
+
+/// STA callback invoked when the background refresh thread updated `KeymapCache`.
+fn sync_preserved_keys_from_weak(weak: &Weak<RefCell<ServiceState>>) {
+    let Some(state) = weak.upgrade() else {
+        return;
+    };
+    let notify_sinks = {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return;
+        };
+        let (excluded, notify_sinks) = exclusion_gate(&mut state);
+        sync_preserved_keys(&mut state, excluded);
+        notify_sinks
+    };
+    if notify_sinks.is_some() {
+        crate::langbar::notify_update(notify_sinks.as_ref());
+    }
+}
+
+/// Synchronizes `ITfKeystrokeMgr::PreserveKey` registrations with the cached keymap.
+///
+/// Must run on the host's STA thread; guarded by `(generation, excluded)` so the typing hot path
+/// is two integer/bool comparisons when nothing changed.
+fn sync_preserved_keys(state: &mut ServiceState, excluded: bool) {
+    let generation = state.keymap.generation();
+    if state.preserved_generation == generation && state.preserved_excluded == excluded {
+        return;
+    }
+    unpreserve_all(state);
+    state.preserved_generation = generation;
+    state.preserved_excluded = excluded;
+    if excluded {
+        return;
+    }
+    let Some(keystroke_mgr) = state.keystroke_mgr.as_ref() else {
+        return;
+    };
+    let keymap = state.keymap.current();
+    let specs = keys::preserved_key_specs(&keymap);
+    let desc = crate::text::to_utf16("Nayuta IME mode");
+    for spec in specs {
+        let guid = crate::guids::preserved_key_guid(spec.vk, spec.tf_modifiers).to_windows();
+        let prekey = TF_PRESERVEDKEY {
+            uVKey: u32::from(spec.vk),
+            uModifiers: spec.tf_modifiers,
+        };
+        match unsafe { keystroke_mgr.PreserveKey(state.client_id, &guid, &prekey, &desc) } {
+            Ok(()) => {
+                tracing::debug!(
+                    vk = format_args!("{:#04x}", spec.vk),
+                    mods = spec.tf_modifiers,
+                    action = ?spec.action,
+                    "preserved IME mode key"
+                );
+                state.preserved_keys.push(PreservedBinding {
+                    guid,
+                    prekey,
+                    action: spec.action,
+                });
+            }
+            Err(error) => {
+                tracing::debug!(
+                    vk = format_args!("{:#04x}", spec.vk),
+                    mods = spec.tf_modifiers,
+                    %error,
+                    "PreserveKey failed; falling back to OnTestKeyDown"
+                );
+            }
+        }
+    }
+}
+
+fn unpreserve_all(state: &mut ServiceState) {
+    let Some(keystroke_mgr) = state.keystroke_mgr.as_ref() else {
+        state.preserved_keys.clear();
+        return;
+    };
+    for entry in state.preserved_keys.drain(..) {
+        let _ = unsafe { keystroke_mgr.UnpreserveKey(&entry.guid, &entry.prekey) };
+    }
+}
+
 /// Returns the thread's keyboard open/close compartment, when the thread manager has one.
 fn openclose_compartment(state: &ServiceState) -> Option<ITfCompartment> {
     let thread_mgr = state.thread_mgr.as_ref()?;
@@ -1019,12 +1212,15 @@ fn apply_toggle_action(
     };
 
     // A composition that is already in the requested mode is left alone; switching *out* of a
-    // composition commits what the user can see rather than deleting it.
-    if let Some(context) = context {
-        if composing && target == open {
+    // composition commits what the user can see rather than deleting it. When idle, skip opening
+    // an edit session so toggling works even before any composition or on read-only contexts.
+    if composing {
+        if target == open {
             return;
         }
-        commit_and_clear(state, context, composing && target != open);
+        if let Some(context) = context {
+            commit_and_clear(state, context, true);
+        }
     }
 
     let Ok(mut state) = state.try_borrow_mut() else {
@@ -1108,13 +1304,14 @@ fn excluded_focused_app(state: &mut ServiceState) -> bool {
     state.focused_app.is_excluded(&exclusions)
 }
 
-/// Applies the exclusion gate, returning `true` when the key must be passed through untouched.
+/// Applies the exclusion gate, returning `(excluded, langbar_sink_to_notify)`.
 ///
 /// When the focused application becomes excluded the text service closes Japanese input (the
 /// compartment other text services and the taskbar read) and remembers that it did so, so losing
 /// focus restores the user's own mode rather than leaving Japanese input enabled everywhere.
-fn exclusion_gate(state: &mut ServiceState) -> bool {
+fn exclusion_gate(state: &mut ServiceState) -> (bool, Option<crate::langbar::SinkSlot>) {
     let excluded = excluded_focused_app(state);
+    let mut changed = false;
     if excluded && !state.excluded_suppression {
         state.excluded_suppression = true;
         tracing::info!(
@@ -1122,22 +1319,42 @@ fn exclusion_gate(state: &mut ServiceState) -> bool {
             "focused application is excluded; closing Japanese input"
         );
         write_open(state, false);
+        changed = true;
     } else if !excluded && state.excluded_suppression {
         state.excluded_suppression = false;
         tracing::info!("focused application is no longer excluded; reopening Japanese input");
         write_open(state, true);
+        changed = true;
     }
-    excluded
+    let notify = changed
+        .then(|| state.langbar.as_ref().map(|bar| bar.sinks.clone()))
+        .flatten();
+    (excluded, notify)
 }
 
-/// Writes `open` into the service state and the TSF keyboard open/close compartment.
+/// Writes `open` into the service state, the TSF keyboard open/close compartment, and the
+/// input-mode conversion compartment.
 fn write_open(state: &mut ServiceState, open: bool) {
     state.open = open;
-    let Some(compartment) = openclose_compartment(state) else {
-        return;
-    };
-    let value = VARIANT::from(i32::from(open));
-    let _ = unsafe { compartment.SetValue(state.client_id, &value) };
+    if let Some(compartment) = openclose_compartment(state) {
+        let value = VARIANT::from(i32::from(open));
+        let _ = unsafe { compartment.SetValue(state.client_id, &value) };
+    }
+    if let Some(thread_mgr) = state.thread_mgr.as_ref() {
+        if let Ok(compartments) = thread_mgr.cast::<ITfCompartmentMgr>() {
+            if let Ok(conv) =
+                unsafe { compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }
+            {
+                let mode = if open {
+                    TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE | TF_CONVERSIONMODE_ROMAN
+                } else {
+                    TF_CONVERSIONMODE_ALPHANUMERIC
+                };
+                let value = VARIANT::from(mode as i32);
+                let _ = unsafe { conv.SetValue(state.client_id, &value) };
+            }
+        }
+    }
 }
 
 /// Advises this object as `ITfCompartmentEventSink` on the open/close compartment.
