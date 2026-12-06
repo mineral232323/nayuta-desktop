@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GdiFlush, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HBITMAP,
+    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, HBITMAP,
     OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -268,7 +268,7 @@ fn render_mode_icon(open: bool) -> Option<HICON> {
     pixels.fill(0);
 
     let old_bmp = unsafe { SelectObject(dc, color_bmp.into()) };
-    let font_height = -((height * 9 / 10).max(12));
+    let font_height = -((height * 13 / 16).max(12));
     let font_face: PCWSTR = w!("Yu Gothic UI");
     let font = unsafe {
         CreateFontW(
@@ -276,7 +276,7 @@ fn render_mode_icon(open: bool) -> Option<HICON> {
             0,
             0,
             0,
-            FW_SEMIBOLD.0 as i32,
+            FW_NORMAL.0 as i32,
             0,
             0,
             0,
