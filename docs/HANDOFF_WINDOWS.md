@@ -177,9 +177,16 @@ icacls "C:\Program Files\Nayuta" | Select-String "APPLICATION PACKAGES"
 
 ### 5.3 キー操作 (`frontends/windows/src/keys.rs` の仕様)
 
+モード切替キーは `nayuta-proto` の `keymap` モジュール (`Keymap::default()`) が決めます。
+フロントエンド側は VK → `KeyName` の正規化だけを行います (`keys::key_name`)。
+
 | キー | 期待 |
 | --- | --- |
-| `半角/全角` / `Alt` + `` ` `` | 日本語入力 ON/OFF トグル |
+| `半角/全角` | 日本語入力 ON/OFF トグル (`Action::ToggleOpen`) |
+| `Alt` + `` ` `` | 同上 (US 配列) |
+| `英数` | 日本語入力 OFF (`Action::ToAlphanumeric`) |
+| `かな` | 日本語入力 ON (`Action::ToHiragana`) |
+| `Ctrl+Space` | **既定では未割当** (アプリのショートカットを奪わない)。`keymap` で明示的に割当可能 |
 | ローマ字 | ひらがなプリエディット + ライブ変換 |
 | `Space` | 変換 / 次候補 |
 | `Enter` | 確定 |
@@ -189,11 +196,59 @@ icacls "C:\Program Files\Nayuta" | Select-String "APPLICATION PACKAGES"
 | `Shift+Enter` | ひらがな確定 |
 | `無変換` | キャンセル |
 
-- [ ] JIS キーボードで `半角/全角` (VK_OEM_AUTO `0xF3` / VK_OEM_ENLW `0xF4`) が効く
+- [ ] JIS キーボードで `半角/全角` (VK_KANJI `0x19` / VK_OEM_AUTO `0xF3` / VK_OEM_ENLW `0xF4`) が効く
 - [ ] US キーボードで `Alt+~` が効く
+- [ ] `英数` で閉じ、`かな` で開く (トグルではなく方向つき)
+- [ ] Win+Space / タスクバーの入力インジケータで切り替えても、あ/A 表示と実挙動がズレない
+- [ ] 変換中に `半角/全角` を押すと、プリエディットが **消えずに確定** される
 - [ ] `OnTestKeyDown` が副作用なしで、IME オフ時にキーを素通りさせる (他 IME と競合しない)
 - [ ] デッドキー (US 配列の `` ` `` `^` 等) が壊れない
 - [ ] Ctrl/Alt/Win 併用ショートカットが奪われない (`Ctrl+C`, `Alt+Tab`, `Win+.` 等)
+
+### 5.3.1 ユーザー定義キーマップ (`keymap_cache.rs`)
+
+キーマップは `NayutaConfig::keymap` にあり、TSF DLL は **`config.toml` を直接読まない**。
+理由は 2 つ:
+
+1. Win11 のメモ帳 / Edge は AppContainer で動き、`%APPDATA%\nayuta\config.toml` は
+   リダイレクトされて空に見える。読むと既定値に落ち、最初に試すアプリで割り当てが効かない。
+2. TSF のコールバックはホストの STA スレッドで走る。`GetConfig` はソケット往復で
+   `CONNECT_TIMEOUT = 2s` を持っているので、同期で呼ぶとフォーカス変更が固まる。
+
+代わりに `frontends/windows/src/keymap_cache.rs` の `KeymapCache` が値を持ち、
+バックグラウンドスレッド (`nayuta-keymap-refresh`) が 60 秒ごとに `GetConfig` で更新します。
+デーモンに繋がらない間は直前のキーマップ (無ければ既定値) を保持し、1 秒から倍々で
+最大 60 秒までバックオフします。スレッドは `Activate` で起動し、`Deactivate` で停止します。
+停止待ちは `SHUTDOWN_GRACE` (250ms) までで、それを超えたスレッドは切り離して自然終了に任せます
+(`Deactivate` はホストの UI スレッドで走るため、ここで待つとアプリ切替が固まる)。
+
+- [ ] 設定アプリで `Ctrl+Space` を割り当て → **メモ帳 (AppContainer) でも** 60 秒以内に効く
+- [ ] 設定アプリを閉じてデーモンを停止 → キー操作が固まらず、既定キーマップのまま動く
+- [ ] デーモン無しでアプリを起動 → ログに `keymap refresh could not reach nayuta-daemon` が出て、
+      設定アプリを起動した後 (`nayuta-daemon` が自動起動) に割り当てが反映される
+- [ ] わざと `Ctrl+C` を割り当て → 設定アプリが衝突警告を出し、保存後に行が「保存されません」になる
+- [ ] デーモンを応答不能にしてから Alt+Tab → 切替が 250ms 以上引っかからない (`SHUTDOWN_GRACE`)
+
+同じスナップショット (`CachedSettings`) に**除外アプリ**も載っている。同じスレッドが
+`GetConfig` 1 回で両方を更新するので、キー入力経路で設定のための IPC は発生しない。
+
+### 5.3.2 除外アプリ (`frontends/windows/src/app_filter.rs`)
+
+`NayutaConfig::exclusions` に載っているアプリでは、TSF は**キーを一切奪わない**。判定は
+`GetForegroundWindow` → `GetWindowThreadProcessId` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+→ `QueryFullProcessImageNameW`。結果は HWND 単位でキャッシュし、フォーカスが動いたときだけ引き直す。
+プロセスを開けないホスト (保護されたプロセス) では**失敗もそのウィンドウのあいだ記憶する** —
+キー入力ごとに開き直すと、成功しないまま毎回待たされる。
+
+除外に入った時点で TSF の open 状態を閉じ (あ/A 表示も閉じる)、そのアプリを離れたら元の状態へ戻す
+(`excluded_suppression`)。つまり「ゲームの間だけ日本語入力が切れ、戻ると復帰する」。
+判定できないときは**除外しない** — 日本語入力が黙って効かなくなる方が事故として重い。
+
+- [ ] 設定アプリ「除外アプリ」に `notepad.exe` を追加 → メモ帳で半角/全角を押しても切り替わらない
+- [ ] 除外アプリから別のアプリへ Alt+Tab → 日本語入力が元の状態に戻る
+- [ ] 保護されたプロセス (管理者権限のアプリ) 上でタイピング → 1 打鍵あたりの遅延が増えない
+- [ ] `*steam*` のようなワイルドカードで除外できる
+- [ ] 除外中も IME のロゴ (言語バー) が「あ」のまま残らない
 
 ### 5.4 UI / 描画
 
@@ -220,6 +275,8 @@ icacls "C:\Program Files\Nayuta" | Select-String "APPLICATION PACKAGES"
 
 - [ ] `nayuta-settings.exe` が起動し、デーモンに接続して状態を表示する
 - [ ] 設定変更 → 保存 → 再起動しても保持される (`config.toml`)
+- [ ] 「キー割り当て」タブで `Ctrl+Space` を追加 → 保存 → 再起動しても残る
+- [ ] 「既定に戻す」で `半角/全角`・`Alt+` + `` ` ``・`英数`・`かな` の 4 件に戻る
 - [ ] ウィンドウを閉じたら **プロセスが完全終了**する (常駐禁止の制約)
 - [ ] `uninstall.ps1` で DLL 登録解除・Run キー削除・プロセス停止が行われる
       (`%LOCALAPPDATA%\nayuta` / `%APPDATA%\nayuta` は残るのが仕様)
@@ -336,8 +393,8 @@ $env:ODP_PROFILE = "1"   # 不要
 | パス | 役割 |
 | --- | --- |
 | `frontends/windows/src/lib.rs` | `DllMain` / `DllGetClassObject` / `DllCanUnloadNow` / `DllRegister(Un)Server`、panic guard、`MODULE_HANDLE` |
-| `frontends/windows/src/tsf.rs` | `NayutaTextService` (TIP)、`ITfTextInputProcessorEx` / `ITfThreadMgrEventSink` / `ITfKeyEventSink` / `ITfCompositionSink` / `ITfEditSession`、`IClassFactory` |
-| `frontends/windows/src/keys.rs` | VK → `KeyEvent` 変換、`is_ime_toggle_key`、`should_eat_key` (OS 非依存・テスト対象) |
+| `frontends/windows/src/tsf.rs` | `NayutaTextService` (TIP)、`ITfTextInputProcessorEx` / `ITfThreadMgrEventSink` / `ITfKeyEventSink` / `ITfCompositionSink` / `ITfCompartmentEventSink` / `ITfEditSession`、`IClassFactory` |
+| `frontends/windows/src/keys.rs` | VK → `KeyEvent` / `KeyName` 変換、`mode_action`、`should_eat_key` (OS 非依存・テスト対象) |
 | `frontends/windows/src/text.rs` | UTF-16 ヘルパ、プリエディット平坦化、コンテキスト 64 文字キャップ |
 | `frontends/windows/src/layout.rs` | DPI 対応候補ウィンドウ配置・ヒットテスト (テスト対象) |
 | `frontends/windows/src/candidate_window.rs` | Win32 ポップアップ (`WS_EX_NOACTIVATE`)、GDI 描画、クリック選択 |

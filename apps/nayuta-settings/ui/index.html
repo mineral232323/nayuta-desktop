@@ -35,6 +35,22 @@
           </svg>
           <span>英字入力</span>
         </button>
+        <button class="nav-item" role="tab" aria-selected="false" data-tab="keymap">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="2.5" y="5" width="15" height="10" rx="2" stroke="currentColor" stroke-width="1.6" />
+            <path d="M5.5 8h.01M8.5 8h.01M11.5 8h.01M14.5 8h.01M5.5 12h9" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+          <span>キー割り当て</span>
+        </button>
+        <button class="nav-item" role="tab" aria-selected="false" data-tab="apps">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="3" y="3.5" width="14" height="10" rx="1.8" stroke="currentColor" stroke-width="1.6" />
+            <path d="M7 16.5h6M10 13.5v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            <path d="M8 8.5h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span>除外アプリ</span>
+          <span class="nav-count" id="nav-apps-count">0</span>
+        </button>
         <button class="nav-item" role="tab" aria-selected="false" data-tab="dict">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <path d="M5 3.5h9a1.5 1.5 0 011.5 1.5v10a1.5 1.5 0 01-1.5 1.5H5A1.5 1.5 0 013.5 15V5A1.5 1.5 0 015 3.5zM7 7.5h6M7 10.5h6M7 13.5h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
@@ -225,7 +241,104 @@
         </div>
       </section>
 
-      <!-- Tab 3: User Dictionary -->
+      <!-- Tab 3: Keymap -->
+      <section class="panel" id="panel-keymap" role="tabpanel" hidden>
+        <header class="panel-header">
+          <h1>キー割り当て</h1>
+          <p class="panel-desc">日本語入力の ON/OFF を切り替えるキーを自由に決められます。上にある行ほど優先されます。</p>
+        </header>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <span class="setting-title">モード切替キー</span>
+              <p class="setting-help">
+                既定は <kbd>半角/全角</kbd>・<kbd>Alt</kbd>+<kbd>`</kbd> で ON/OFF、<kbd>英数</kbd> で英字、<kbd>かな</kbd> で日本語です。
+                <kbd>Ctrl</kbd>+<kbd>Space</kbd> なども追加できますが、アプリのショートカットと衝突する場合は警告が出ます。
+              </p>
+            </div>
+            <div class="keymap-actions">
+              <button type="button" class="btn btn-secondary" id="btn-keymap-capture">キーを押して追加</button>
+              <button type="button" class="btn btn-ghost" id="btn-keymap-reset">既定に戻す</button>
+            </div>
+          </div>
+
+          <div class="keymap-capture" id="keymap-capture" hidden>
+            <span class="keymap-capture-label">キーを押してください…</span>
+            <span class="keymap-capture-chord mono" id="keymap-capture-chord">-</span>
+            <div class="keymap-capture-actions">
+              <button type="button" class="btn btn-primary" id="btn-keymap-capture-save" disabled>このキーを追加</button>
+              <button type="button" class="btn btn-ghost" id="btn-keymap-capture-cancel">キャンセル</button>
+            </div>
+          </div>
+
+          <div class="keymap-warning" id="keymap-warning" hidden></div>
+
+          <ul class="keymap-list" id="keymap-list" aria-label="モード切替キー"></ul>
+          <p class="keymap-empty" id="keymap-empty" hidden>割り当てがありません。既定に戻すと復元できます。</p>
+        </div>
+
+        <div class="card">
+          <div class="setting-block">
+            <div class="setting-copy">
+              <span class="setting-title">キーの名前</span>
+              <p class="setting-help">
+                <code class="mono">config.toml</code> を直接編集するときの書き方です。
+                修飾キーは <code class="mono">ctrl</code> / <code class="mono">alt</code> / <code class="mono">super</code> を <code class="mono">+</code> で繋ぎます。
+              </p>
+            </div>
+            <div class="keymap-names">
+              <dl class="keymap-name-list">
+                <div class="keymap-name-row"><dt class="mono">zenkaku_hankaku</dt><dd>半角/全角</dd></div>
+                <div class="keymap-name-row"><dt class="mono">eisu</dt><dd>英数</dd></div>
+                <div class="keymap-name-row"><dt class="mono">kana</dt><dd>かな</dd></div>
+                <div class="keymap-name-row"><dt class="mono">space</dt><dd>Space</dd></div>
+                <div class="keymap-name-row"><dt class="mono">{ char = "a" }</dt><dd>任意の文字キー</dd></div>
+              </dl>
+              <dl class="keymap-name-list">
+                <div class="keymap-name-row"><dt class="mono">toggle_open</dt><dd>ON/OFF を切り替え</dd></div>
+                <div class="keymap-name-row"><dt class="mono">to_alphanumeric</dt><dd>英字入力へ</dd></div>
+                <div class="keymap-name-row"><dt class="mono">to_hiragana</dt><dd>日本語入力へ</dd></div>
+                <div class="keymap-name-row"><dt class="mono">to_hiragana_only</dt><dd>日本語入力へ（閉じない）</dd></div>
+              </dl>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Excluded applications -->
+      <section class="panel" id="panel-apps" role="tabpanel" hidden>
+        <header class="panel-header">
+          <h1>除外アプリ</h1>
+          <p class="panel-desc">ここに登録したアプリでは、Nayuta が一切キーを横取りしません。ゲームやリモートデスクトップ、独自の補完を持つエディタなどに向いています。</p>
+        </header>
+
+        <div class="card">
+          <form class="apps-add" id="apps-form">
+            <input
+              class="input mono"
+              id="apps-input"
+              type="text"
+              placeholder="notepad.exe / *steam* / C:\Games\game.exe"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="除外するアプリ"
+            />
+            <button type="submit" class="btn btn-primary" id="btn-apps-add">追加</button>
+          </form>
+          <p class="setting-help">
+            名前だけならプロセス名と一致します。<code class="mono">\</code> や <code class="mono">/</code> を含む場合はパスの末尾として扱い、
+            <code class="mono">*</code> は任意の文字列に一致します。大文字小文字は区別しません。
+          </p>
+
+          <div class="keymap-warning" id="apps-warning" hidden></div>
+
+          <ul class="apps-list" id="apps-list" aria-label="除外アプリ"></ul>
+          <p class="apps-empty" id="apps-empty" hidden>除外アプリはありません。すべてのアプリで日本語入力が使えます。</p>
+        </div>
+      </section>
+
+      <!-- Tab 5: User Dictionary -->
       <section class="panel" id="panel-dict" role="tabpanel" hidden>
         <header class="panel-header">
           <h1>ユーザー辞書</h1>
@@ -268,7 +381,7 @@
         </div>
       </section>
 
-      <!-- Tab 4: Status -->
+      <!-- Tab 6: Status -->
       <section class="panel" id="panel-status" role="tabpanel" hidden>
         <header class="panel-header">
           <h1>ステータス</h1>

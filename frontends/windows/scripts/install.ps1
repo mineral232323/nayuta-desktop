@@ -105,6 +105,25 @@ Write-Step "registering $Dll"
 & regsvr32.exe /s $Dll
 if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed (exit $LASTEXITCODE); check that $Dll is a valid TSF DLL" }
 
+Write-Step 'enabling Nayuta in the Japanese keyboard list'
+try {
+    $Tip = '0411:{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B01}{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B02}'
+    $Langs = Get-WinUserLanguageList
+    $Ja = $Langs | Where-Object { $_.LanguageTag -match '^ja(-|$)' } | Select-Object -First 1
+    if (-not $Ja) {
+        $Added = New-WinUserLanguageList -Language 'ja'
+        $Langs.Add($Added[0])
+        $Ja = $Added[0]
+    }
+    if ($Ja.InputMethodTips -notcontains $Tip) {
+        $Ja.InputMethodTips.Add($Tip)
+        Set-WinUserLanguageList $Langs -Force
+    }
+}
+catch {
+    Write-Warning "could not add Nayuta to the user language list automatically: $_"
+}
+
 if (-not $NoAutoStart) {
     Write-Step 'registering the daemon for auto-start'
     $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'

@@ -20,7 +20,9 @@ use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
 use nayuta_client::{ClientConfig, NayutaClient as Client};
-use nayuta_proto::{KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate};
+use nayuta_proto::exclusion::AppExclusions;
+use nayuta_proto::keymap::{Action, Ctx, KeyName, Keymap, Resolution};
+use nayuta_proto::{InputMode, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate};
 
 /// Key codes understood by the daemon (`docs/PROTOCOL.md` §5).
 #[repr(C)]
@@ -50,6 +52,28 @@ pub enum NayutaKeyCode {
     NayutaKeyHenkan,
     NayutaKeyHiraganaKatakana,
     NayutaKeyEisu,
+}
+
+/// Input mode (`NayutaInputMode`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NayutaInputMode {
+    NayutaInputHiragana = 0,
+    NayutaInputAlphanumeric = 1,
+}
+
+/// What a mode key does, as resolved against the shared keymap.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NayutaModeAction {
+    /// Not a mode key, or no keymap is loaded: the frontend handles the key as usual.
+    NayutaModeNone = 0,
+    /// Flip between Japanese and direct input.
+    NayutaModeToggle = 1,
+    /// Switch to direct input (英数).
+    NayutaModeAlphanumeric = 2,
+    /// Switch to Japanese input (かな).
+    NayutaModeHiragana = 3,
 }
 
 /// Preedit styling.
@@ -108,6 +132,9 @@ pub struct NayutaUiUpdate {
     pub candidate_page_size: usize,
     pub has_live_timer: bool,
     pub live_convert_after_ms: u32,
+    /// `has_mode` is `false` when this update reports no mode change.
+    pub has_mode: bool,
+    pub mode: NayutaInputMode,
 }
 
 /// Opaque client handle (`NayutaClient` in the generated header).
@@ -199,6 +226,22 @@ fn key_event(event: &NayutaKeyEvent) -> Option<KeyEvent> {
     })
 }
 
+/// C view of [`InputMode`].
+fn input_mode(mode: InputMode) -> NayutaInputMode {
+    match mode {
+        InputMode::Hiragana => NayutaInputMode::NayutaInputHiragana,
+        InputMode::Alphanumeric => NayutaInputMode::NayutaInputAlphanumeric,
+    }
+}
+
+/// [`InputMode`] of a C value; unknown values fall back to Japanese input.
+fn proto_input_mode(mode: NayutaInputMode) -> InputMode {
+    match mode {
+        NayutaInputMode::NayutaInputAlphanumeric => InputMode::Alphanumeric,
+        NayutaInputMode::NayutaInputHiragana => InputMode::Hiragana,
+    }
+}
+
 fn preedit_style(style: PreeditStyle) -> NayutaPreeditStyle {
     match style {
         PreeditStyle::Plain => NayutaPreeditStyle::NayutaPreeditPlain,
@@ -264,6 +307,8 @@ fn boxed_update(update: UiUpdate) -> *mut NayutaUiUpdate {
         candidate_page_size: page_size,
         has_live_timer: update.live_convert_after_ms.is_some(),
         live_convert_after_ms: update.live_convert_after_ms.unwrap_or(0),
+        has_mode: update.mode.is_some(),
+        mode: input_mode(update.mode.unwrap_or(InputMode::Hiragana)),
     });
     Box::into_raw(boxed)
 }
@@ -283,6 +328,8 @@ fn failed_update() -> *mut NayutaUiUpdate {
         candidate_page_size: 0,
         has_live_timer: false,
         live_convert_after_ms: 0,
+        has_mode: false,
+        mode: NayutaInputMode::NayutaInputHiragana,
     }))
 }
 
@@ -438,6 +485,146 @@ pub extern "C" fn nayuta_session_reset(
     session_id: u64,
 ) -> *mut NayutaUiUpdate {
     update_from(client, |client| client.reset(session_id))
+}
+
+/// Switches the session's input mode (`Request::SetInputMode`).
+///
+/// The frontend owns the authoritative mode (on Windows the TSF open/close compartment); calling
+/// this keeps the daemon in step so it stops composing keys in direct input.
+#[no_mangle]
+pub extern "C" fn nayuta_session_set_input_mode(
+    client: *mut NayutaClient,
+    session_id: u64,
+    mode: NayutaInputMode,
+) -> *mut NayutaUiUpdate {
+    update_from(client, |client| {
+        client.set_input_mode(session_id, proto_input_mode(mode))
+    })
+}
+
+/// A [`Keymap`] snapshot, so a C++ frontend can ask this library what a key means without
+/// reimplementing chord matching or reading `config.toml` behind the daemon's back.
+pub struct NayutaKeymap {
+    keymap: Keymap,
+    exclusions: AppExclusions,
+}
+
+impl std::fmt::Debug for NayutaKeymap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NayutaKeymap")
+            .field("bindings", &self.keymap.bindings.len())
+            .field("exclusions", &self.exclusions.apps.len())
+            .finish()
+    }
+}
+
+/// Fetches the keymap the daemon currently has, or `NULL` when the daemon is unreachable.
+///
+/// The daemon owns this value (`NayutaConfig::keymap`); a frontend that caches the result and
+/// re-fetches on reconnection stays in step with the settings app.
+#[no_mangle]
+pub extern "C" fn nayuta_client_keymap(client: *mut NayutaClient) -> *mut NayutaKeymap {
+    catch(ptr::null_mut(), || {
+        let Some(client) = (unsafe { handle(client) }) else {
+            return ptr::null_mut();
+        };
+        match lock(client).get_config() {
+            Ok(config) => {
+                let config = config.sanitized();
+                Box::into_raw(Box::new(NayutaKeymap {
+                    keymap: config.keymap,
+                    exclusions: config.exclusions,
+                }))
+            }
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
+/// Frees a keymap returned by [`nayuta_client_keymap`]. Safe with `NULL`.
+#[no_mangle]
+pub extern "C" fn nayuta_keymap_free(keymap: *mut NayutaKeymap) {
+    catch((), || {
+        if !keymap.is_null() {
+            drop(unsafe { Box::from_raw(keymap) });
+        }
+    });
+}
+
+/// Whether the user excluded the application named `process_name`, which may be `NULL`.
+///
+/// `path` is the executable's full path when the frontend can obtain it, or `NULL`. Matching rules
+/// live in `nayuta_proto::exclusion`, so Windows and the Linux frontends cannot disagree about
+/// whether `notepad.exe` is the same entry as `C:\Windows\System32\notepad.exe`.
+///
+/// Returns `false` for a `NULL` keymap or name: an unidentifiable host is not an excluded one.
+#[no_mangle]
+pub extern "C" fn nayuta_keymap_excludes_app(
+    keymap: *const NayutaKeymap,
+    process_name: *const std::os::raw::c_char,
+    path: *const std::os::raw::c_char,
+) -> bool {
+    catch(false, || {
+        let Some(keymap) = (unsafe { keymap.as_ref() }) else {
+            return false;
+        };
+        let Some(name) = (unsafe { c_string(process_name) }) else {
+            return false;
+        };
+        let path = unsafe { c_string(path) };
+        keymap.exclusions.excludes(&name, path.as_deref())
+    })
+}
+
+/// Reads a NUL-terminated UTF-8 string, or `None` for `NULL` or invalid UTF-8.
+///
+/// # Safety
+///
+/// `text` must be `NULL` or point at a NUL-terminated string.
+unsafe fn c_string(text: *const std::os::raw::c_char) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    unsafe { std::ffi::CStr::from_ptr(text) }
+        .to_str()
+        .ok()
+        .map(std::string::ToString::to_string)
+}
+
+/// What `event` means as a mode key, given the frontend's current mode and composition state.
+///
+/// `open` is whether Japanese input is on; `composing` whether a preedit is on screen. Mirrors the
+/// Windows TSF frontend, so both platforms resolve `Ctrl+Space` (and any user binding) identically.
+#[no_mangle]
+pub extern "C" fn nayuta_keymap_resolve(
+    keymap: *const NayutaKeymap,
+    event: *const NayutaKeyEvent,
+    open: bool,
+    composing: bool,
+) -> NayutaModeAction {
+    catch(NayutaModeAction::NayutaModeNone, || {
+        if keymap.is_null() || event.is_null() {
+            return NayutaModeAction::NayutaModeNone;
+        }
+        let (keymap, event) = (unsafe { &*keymap }, unsafe { &*event });
+        let Some(key) = key_event(event) else {
+            return NayutaModeAction::NayutaModeNone;
+        };
+        let Some(name) = KeyName::from_key_code(&key.code) else {
+            return NayutaModeAction::NayutaModeNone;
+        };
+        let ctx = Ctx { open, composing };
+        match keymap.keymap.resolve(name, key.modifiers, ctx) {
+            Resolution::Pass => NayutaModeAction::NayutaModeNone,
+            Resolution::Consume(Action::ToggleOpen) => NayutaModeAction::NayutaModeToggle,
+            Resolution::Consume(Action::ToAlphanumeric) => {
+                NayutaModeAction::NayutaModeAlphanumeric
+            }
+            Resolution::Consume(Action::ToHiragana | Action::ToHiraganaOnly) => {
+                NayutaModeAction::NayutaModeHiragana
+            }
+        }
+    })
 }
 
 /// Frees an update returned by this library. Safe with `NULL`.

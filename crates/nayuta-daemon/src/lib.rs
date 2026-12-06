@@ -386,6 +386,17 @@ impl Shared {
                     .reset();
                 (Response::Ui(update), false)
             }
+            Request::SetInputMode { session_id, mode } => {
+                let Some(session) = self.session(*session_id) else {
+                    return (unknown_session(*session_id), false);
+                };
+                // Commits a pending composition, like a mode key in MS-IME.
+                let update = session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .set_input_mode(*mode);
+                (Response::Ui(update), false)
+            }
             Request::UserDictAdd { reading, surface } => {
                 let Some(engine) = engine.as_deref() else {
                     return (engine_unavailable(), false);

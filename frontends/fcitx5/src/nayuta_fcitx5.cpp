@@ -71,9 +71,14 @@ constexpr std::uint64_t kReconnectDelayMs = 2000;
 constexpr std::size_t kDefaultPageSize = 9;
 
 using UiUpdatePtr = std::unique_ptr<NayutaUiUpdate, void (*)(NayutaUiUpdate *)>;
+using KeymapPtr = std::unique_ptr<NayutaKeymap, void (*)(NayutaKeymap *)>;
 
 UiUpdatePtr wrapUpdate(NayutaUiUpdate *update) {
   return UiUpdatePtr(update, &nayuta_ui_update_free);
+}
+
+KeymapPtr wrapKeymap(NayutaKeymap *keymap) {
+  return KeymapPtr(keymap, &nayuta_keymap_free);
 }
 
 std::uint64_t monotonicMs() {
@@ -176,6 +181,9 @@ struct NayutaState final : public fcitx::InputContextProperty {
   }
 
   std::uint64_t session = 0;
+  /// Whether Japanese input is on. This is the fcitx-side truth; it is pushed to the daemon with
+  /// `SetInputMode` so the daemon stops composing in direct input.
+  bool open = true;
   bool preeditVisible = false;
   bool candidateVisible = false;
   bool auxVisible = false;
@@ -365,6 +373,7 @@ public:
         factory_([](fcitx::InputContext &) { return new NayutaState(); }) {
     instance_->inputContextManager().registerProperty("nayuta-state",
                                                       &factory_);
+    refreshKeymap();
   }
 
   ~NayutaEngine() override { disarmLiveTimer(); }
@@ -382,6 +391,15 @@ public:
   void selectCandidate(fcitx::InputContext *inputContext, std::uint32_t index);
 
 private:
+  /// (Re)loads the mode-key map from the daemon; keeps the current one when it is unreachable.
+  void refreshKeymap();
+  /// what `key` means as a mode key for `state`, resolved by the shared keymap in nayuta-proto.
+  NayutaModeAction resolveModeKey(const NayutaKeyEvent &key, const NayutaState &state) const;
+  /// Switches the input mode (commit-then-switch, like MS-IME) and repaints.
+  void applyModeAction(fcitx::InputContext *inputContext, NayutaState *state,
+                       NayutaModeAction action);
+  /// Whether the user asked Nayuta to leave the focused application alone.
+  bool excludedApp(fcitx::InputContext *inputContext) const;
   NayutaState *stateFor(fcitx::InputContext *inputContext);
   void render(fcitx::InputContext *inputContext, const NayutaUiUpdate *update);
   void clearUi(fcitx::InputContext *inputContext);
@@ -392,6 +410,10 @@ private:
 
   fcitx::Instance *instance_;
   fcitx::FactoryFor<NayutaState> factory_;
+  /// Mode keys (`半角/全角`, `英数`, `かな`, `Ctrl+Space`, ...). Owned here so every input context
+  /// shares one snapshot; `nullptr` means "daemon unreachable, use the defaults baked into the
+  /// daemon-side keymap" -- a mode key simply does nothing until the next successful fetch.
+  KeymapPtr keymap_{nullptr, &nayuta_keymap_free};
   std::unique_ptr<fcitx::EventSourceTime> liveTimer_;
   fcitx::ICUUID liveUuid_{};
   std::uint64_t liveGeneration_ = 0;
@@ -411,6 +433,26 @@ void NayutaCandidateWord::select(fcitx::InputContext *inputContext) const {
   }
 }
 
+bool NayutaEngine::excludedApp(fcitx::InputContext *inputContext) const {
+  if (keymap_ == nullptr || inputContext == nullptr) {
+    return false;
+  }
+  // fcitx exposes the program name and, where available, the full path; both are matched against
+  // the same rules the settings app shows, so `game.exe` and `C:\Games\game.exe` both work.
+  std::string name = inputContext->program();
+  std::string path;
+  const std::string *pathPtr = nullptr;
+#if defined(FCITX_HAS_PROGRAM_PATH)
+  path = inputContext->programPath().native();
+  if (!path.empty()) {
+    pathPtr = &path;
+  }
+#endif
+  return nayuta_keymap_excludes_app(keymap_.get(), name.c_str(),
+                                    pathPtr != nullptr ? pathPtr->c_str()
+                                                       : nullptr);
+}
+
 NayutaState *NayutaEngine::stateFor(fcitx::InputContext *inputContext) {
   return inputContext != nullptr ? inputContext->propertyFor(&factory_) : nullptr;
 }
@@ -422,6 +464,62 @@ void NayutaEngine::resetSession(NayutaState *state) {
   }
 }
 
+void NayutaEngine::refreshKeymap() {
+  NayutaClient *client = Connection::instance().client();
+  if (client == nullptr) {
+    return;
+  }
+  KeymapPtr keymap = wrapKeymap(nayuta_client_keymap(client));
+  if (keymap != nullptr) {
+    keymap_ = std::move(keymap);
+  }
+}
+
+NayutaModeAction NayutaEngine::resolveModeKey(const NayutaKeyEvent &key,
+                                              const NayutaState &state) const {
+  if (keymap_ == nullptr) {
+    return NAYUTA_MODE_NONE;
+  }
+  return nayuta_keymap_resolve(keymap_.get(), &key, state.open,
+                               state.preeditVisible);
+}
+
+void NayutaEngine::applyModeAction(fcitx::InputContext *inputContext,
+                                   NayutaState *state,
+                                   NayutaModeAction action) {
+  if (inputContext == nullptr || state == nullptr ||
+      action == NAYUTA_MODE_NONE) {
+    return;
+  }
+  const bool target = action == NAYUTA_MODE_TOGGLE
+                          ? !state->open
+                          : action == NAYUTA_MODE_HIRAGANA;
+  if (target == state->open) {
+    return;
+  }
+  state->open = target;
+
+  NayutaClient *client = Connection::instance().client();
+  if (state->session == 0) {
+    return;
+  }
+  if (client == nullptr) {
+    return;
+  }
+  // The daemon commits a pending composition and stops composing in direct input, so the mode on
+  // both sides changes together and no preedit is silently dropped.
+  UiUpdatePtr update = wrapUpdate(nayuta_session_set_input_mode(
+      client, state->session,
+      target ? NAYUTA_INPUT_HIRAGANA
+             : NAYUTA_INPUT_ALPHANUMERIC));
+  if (!update || !update->ok) {
+    Connection::instance().invalidate();
+    resetSession(state);
+    return;
+  }
+  render(inputContext, update.get());
+}
+
 void NayutaEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
                             fcitx::KeyEvent &event) {
   if (event.isRelease()) {
@@ -431,16 +529,29 @@ void NayutaEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
   if (inputContext == nullptr) {
     return;
   }
+  // An excluded program keeps every key, including the mode keys: the user asked us to stay out
+  // of the way here, and a keystroke we claimed silently is worse than one we never saw.
+  if (excludedApp(inputContext)) {
+    return;
+  }
   NayutaKeyEvent key{};
   if (!translateKey(event.key(), event.rawKey(), &key)) {
     return;
   }
-  NayutaClient *client = Connection::instance().client();
-  if (client == nullptr) {
-    return;
-  }
   NayutaState *state = stateFor(inputContext);
   if (state == nullptr) {
+    return;
+  }
+  // Mode keys are resolved against the shared keymap before anything else: `Ctrl+Space` must be
+  // claimable even though the daemon would ignore a ctrl-modified key as typing.
+  const NayutaModeAction mode = resolveModeKey(key, *state);
+  if (mode != NAYUTA_MODE_NONE) {
+    applyModeAction(inputContext, state, mode);
+    event.filterAndAccept();
+    return;
+  }
+  NayutaClient *client = Connection::instance().client();
+  if (client == nullptr) {
     return;
   }
   if (state->session == 0) {
@@ -448,6 +559,17 @@ void NayutaEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
     if (state->session == 0) {
       Connection::instance().invalidate();
       return;
+    }
+    if (!state->open) {
+      // The user switched to direct input before this session existed; tell the new session.
+      UiUpdatePtr update = wrapUpdate(nayuta_session_set_input_mode(
+          client, state->session, NAYUTA_INPUT_ALPHANUMERIC));
+      if (!update || !update->ok) {
+        Connection::instance().invalidate();
+        resetSession(state);
+        return;
+      }
+      render(inputContext, update.get());
     }
   }
   const std::string context = surroundingContext(inputContext->surroundingText());
@@ -498,6 +620,9 @@ void NayutaEngine::render(fcitx::InputContext *inputContext,
   NayutaState *state = stateFor(inputContext);
   if (state == nullptr) {
     return;
+  }
+  if (update->has_mode) {
+    state->open = update->mode != NAYUTA_INPUT_ALPHANUMERIC;
   }
   fcitx::InputPanel &panel = inputContext->inputPanel();
 
@@ -669,6 +794,10 @@ void NayutaEngine::onLiveTimer() {
 void NayutaEngine::activate(const fcitx::InputMethodEntry & /*entry*/,
                             fcitx::InputContextEvent &event) {
   disarmLiveTimer();
+  // Picks up key-bindings saved in the settings app without restarting fcitx. Refreshing on every
+  // activate costs one `GetConfig` round trip per focus change, which is where bindings are most
+  // likely to have just changed.
+  refreshKeymap();
   if (fcitx::InputContext *inputContext = event.inputContext()) {
     clearUi(inputContext);
   }

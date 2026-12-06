@@ -7,6 +7,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::exclusion::AppExclusions;
+use crate::keymap::Keymap;
+
 /// Environment variable overriding the `config.toml` path.
 pub const CONFIG_PATH_ENV: &str = "NAYUTA_CONFIG_PATH";
 
@@ -21,6 +24,9 @@ pub const MAX_LIVE_CONVERSION_MS: u32 = 5_000;
 
 /// Maximum allowed ONNX intra-op thread count.
 pub const MAX_INTRA_THREADS: usize = 32;
+
+/// Maximum number of mode-switch bindings accepted from `config.toml`.
+pub const MAX_KEYMAP_BINDINGS: usize = 32;
 
 /// Behavior when typing lowercase English words during Japanese composition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -75,6 +81,17 @@ pub struct NayutaConfig {
     pub online_learning: bool,
     /// ONNX Runtime intra-op thread count per model session (applied on daemon restart).
     pub intra_threads: usize,
+    /// Mode-switch keys (半角/全角, 英数, かな, …).
+    ///
+    /// An absent keymap table means [`Keymap::default()`]. `sanitized()` drops bindings that
+    /// would steal an editing shortcut; [`NayutaConfig::keymap_conflicts`] reports them so the
+    /// settings GUI can warn instead of silently discarding the user's choice.
+    pub keymap: Keymap,
+    /// Programs the IME leaves alone (games, remote desktops, editors with their own completion).
+    ///
+    /// See [`AppExclusions`]: a bare name matches the process name, a path is matched as a
+    /// suffix, and `*` is the only wildcard.
+    pub exclusions: AppExclusions,
 }
 
 impl Default for NayutaConfig {
@@ -87,6 +104,8 @@ impl Default for NayutaConfig {
             auto_return_to_japanese: true,
             online_learning: true,
             intra_threads: DEFAULT_INTRA_THREADS,
+            keymap: Keymap::default(),
+            exclusions: AppExclusions::default(),
         }
     }
 }
@@ -101,11 +120,28 @@ impl NayutaConfig {
         }
     }
 
-    /// Clamps numeric fields to safe bounds.
+    /// Clamps numeric fields to safe bounds, repairs the keymap, and tidies the exclusion list.
+    ///
+    /// The keymap is repaired rather than rejected because a bad binding fails silently: a config
+    /// that bound `Ctrl + C` would simply stop copy from working in every application. Bindings
+    /// that steal an editing shortcut or a bare printable key are dropped, duplicates keep the
+    /// first occurrence (matching is first-match-wins), at most [`MAX_KEYMAP_BINDINGS`] survive,
+    /// and a keymap left empty falls back to the defaults so nobody can lock themselves out of
+    /// Japanese input.
     pub fn sanitized(mut self) -> Self {
         self.live_conversion_ms = self.live_conversion_ms.min(MAX_LIVE_CONVERSION_MS);
         self.intra_threads = self.intra_threads.clamp(1, MAX_INTRA_THREADS);
+        self.keymap = self.keymap.repair(MAX_KEYMAP_BINDINGS);
+        self.exclusions = self.exclusions.sanitized();
         self
+    }
+
+    /// Bindings in this config that a text service must not claim.
+    ///
+    /// Non-empty after loading a `config.toml` means the user wrote bindings that would have
+    /// broken `Ctrl + C`-style shortcuts, so the settings GUI should say which ones were ignored.
+    pub fn keymap_conflicts(&self) -> Vec<crate::keymap::Chord> {
+        self.keymap.conflicts()
     }
 }
 
@@ -158,5 +194,114 @@ pub fn default_config_path() -> PathBuf {
             }
         }
         PathBuf::from("nayuta-config.toml")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::{Action, Binding, Chord, KeyName};
+
+    #[test]
+    fn default_config_has_the_default_keymap() {
+        assert_eq!(NayutaConfig::default().keymap, Keymap::default());
+        assert!(NayutaConfig::default().keymap_conflicts().is_empty());
+    }
+
+    #[test]
+    fn a_config_without_an_exclusions_table_has_none() {
+        let parsed: NayutaConfig = toml::from_str("live_conversion = false\n").expect("parse");
+        assert!(!parsed.exclusions.excludes("notepad.exe", None));
+    }
+
+    #[test]
+    fn exclusions_survive_a_toml_round_trip_and_sanitize_on_load() {
+        // `[exclusions] apps = [...]` in a hand-written file is the same thing, spelled out.
+        let text = "exclusions.apps = [\" notepad.exe \", \"\", \"NOTEPAD.EXE\", \"*steam*\"]\n";
+        let parsed: NayutaConfig = toml::from_str(text).expect("parse");
+        // Not sanitized yet: what the file says is what the GUI shows before saving.
+        assert_eq!(parsed.exclusions.apps.len(), 4);
+        let sanitized = parsed.sanitized();
+        assert_eq!(sanitized.exclusions.apps, vec!["notepad.exe", "*steam*"]);
+        assert!(sanitized.exclusions.excludes("Notepad.EXE", None));
+        assert!(!sanitized.exclusions.excludes("code.exe", None));
+    }
+
+    #[test]
+    fn a_config_without_a_keymap_table_keeps_the_defaults() {
+        // Backward compatibility: an existing config.toml has no `[keymap]` table and must keep
+        // 半角/全角 etc. working, not silently fall back to an empty keymap.
+        let parsed: NayutaConfig = toml::from_str("live_conversion = false\n").expect("parse");
+        assert_eq!(parsed.keymap, Keymap::default());
+    }
+
+    #[test]
+    fn a_ctrl_space_binding_survives_a_toml_round_trip() {
+        let mut config = NayutaConfig::default();
+        config.keymap.bindings.insert(
+            0,
+            Binding {
+                chord: Chord::ctrl(KeyName::Space),
+                action: Action::ToggleOpen,
+            },
+        );
+        let text = toml::to_string(&config).expect("serialize");
+        let parsed: NayutaConfig = toml::from_str(&text).expect("parse");
+        assert_eq!(parsed.keymap, config.keymap);
+        assert_eq!(
+            parsed.keymap.lookup(KeyName::Space, crate::types::Modifiers {
+                ctrl: true,
+                ..crate::types::Modifiers::none()
+            }),
+            Some(Action::ToggleOpen)
+        );
+    }
+
+    #[test]
+    fn sanitized_drops_a_ctrl_c_binding_but_keeps_the_rest() {
+        let text = r#"
+[[keymap.bindings]]
+action = "toggle_open"
+[keymap.bindings.chord]
+key = "space"
+[keymap.bindings.chord.mods]
+ctrl = true
+
+[[keymap.bindings]]
+action = "toggle_open"
+[keymap.bindings.chord]
+key = { char = "c" }
+[keymap.bindings.chord.mods]
+ctrl = true
+"#;
+        let raw: NayutaConfig = toml::from_str(text).expect("parse");
+        assert_eq!(raw.keymap.bindings.len(), 2);
+        assert_eq!(raw.keymap_conflicts().len(), 1);
+
+        let clean = raw.clone().sanitized();
+        assert_eq!(clean.keymap.bindings.len(), 1);
+        assert_eq!(
+            clean
+                .keymap
+                .lookup(KeyName::Space, crate::types::Modifiers {
+                    ctrl: true,
+                    ..crate::types::Modifiers::none()
+                }),
+            Some(Action::ToggleOpen)
+        );
+        // The offending binding is reported before it is dropped.
+        assert_eq!(raw.keymap_conflicts()[0].key, KeyName::Char('c'));
+    }
+
+    #[test]
+    fn sanitized_clamps_numeric_fields() {
+        let config = NayutaConfig {
+            live_conversion_ms: 999_999,
+            intra_threads: 0,
+            ..NayutaConfig::default()
+        }
+        .sanitized();
+        assert_eq!(config.live_conversion_ms, MAX_LIVE_CONVERSION_MS);
+        assert_eq!(config.intra_threads, 1);
     }
 }

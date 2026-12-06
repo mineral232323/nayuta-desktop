@@ -122,6 +122,18 @@ pub enum Request {
         surface: String,
     },
     UserDictList,
+    /// 日本語入力 / 直接入力の切り替え (詳細は「入力モード」)。
+    SetInputMode {
+        session_id: SessionId,
+        mode: InputMode,
+    },
+    GetConfig,
+    SetConfig(NayutaConfig),
+    ResetLearning,
+    EnglishWordsGet,
+    EnglishWordsSet {
+        content: String,
+    },
     Shutdown,
 }
 
@@ -174,6 +186,8 @@ pub struct UiUpdate {
     pub candidates: Option<CandidateList>,
     /// Some(ms) ならフロント側タイマーを ms 後にセット、None ならタイマー解除
     pub live_convert_after_ms: Option<u32>,
+    /// Some ならセッションの入力モードが確定した（インジケータ描画用）
+    pub mode: Option<InputMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,12 +209,101 @@ pub enum Response {
     },
     Ui(UiUpdate),
     UserDictEntries(Vec<(String, String)>),
+    Config(NayutaConfig),
+    EnglishWords(String),
     Ok,
     Error {
         message: String,
     },
 }
 ```
+
+### 入力モード (`InputMode`)
+
+```rust
+pub enum InputMode { Hiragana, Alphanumeric }
+```
+
+- モードは**セッション単位**。`SetInputMode` はセッションを日本語⇄直接入力に切り替え、応答の `UiUpdate.mode` に反映後の値を返す。
+- `Alphanumeric` のセッションはどのキーも消費せず `handled = false` で返す。つまり日本語入力が実際に止まる（ラベルだけ変わるのではない）。
+- 変換中に切り替えると、保留中の読みを**確定してから**モードを変える（MS-IME と同じ）。プリエディットは破棄しない。
+- 結果が変わらない `SetInputMode` は何もせず、現在の `UiUpdate` を `handled = true` で返す。
+
+どのキーがモード切替かは各フロントエンドではなく `nayuta-proto` の `keymap` (`NayutaConfig::keymap`) が決める。Windows TSF は TSF の open/close コンパートメントを真実の源にし、fcitx5 / IBus はこの `InputMode` を真実の源にする（詳細は `docs/HANDOFF_WINDOWS.md` §5.3 と各フロントエンドの README）。
+
+### Configuration (`NayutaConfig`)
+
+`GetConfig` / `SetConfig` は設定ファイルの内容そのものを往復させる。`SetConfig` はデーモン側で `sanitized()` を通してから保存・適用されるため、返ってくる `Response::Ok` の後に `GetConfig` を呼ぶと**実際に採用された値**が得られる（GUI はこれを表示する）。
+
+```rust
+pub struct NayutaConfig {
+    pub live_conversion: bool,
+    pub live_conversion_ms: u32,          // sanitized: <= MAX_LIVE_CONVERSION_MS (5000)
+    pub shift_latin: bool,
+    pub auto_english: bool,
+    pub auto_return_to_japanese: bool,
+    pub online_learning: bool,
+    pub intra_threads: usize,             // sanitized: 1..=MAX_INTRA_THREADS (32)
+    pub keymap: Keymap,                   // モード切替キー（下記）
+    pub exclusions: AppExclusions,        // 除外アプリ（下記）
+}
+```
+
+設定ファイルは TOML。欠けているテーブル・キーは既定値で補われる（`serde(default)`）。
+
+#### `keymap`: モード切替キー
+
+ひらがな／英字の切り替えを担うキー割り当て。**先頭ほど優先**され、修飾キー `shift` は一致判定に影響しない（Shift 併用でも同じ割り当てが反応する）。
+
+```toml
+[[keymap.bindings]]
+chord  = { key = "zenkaku_hankaku", mods = {} }
+action = "toggle_open"
+
+[[keymap.bindings]]
+chord  = { key = { char = "`" }, mods = { alt = true } }
+action = "toggle_open"
+
+[[keymap.bindings]]
+chord  = { key = "space", mods = { ctrl = true } }   # 既定では未割り当て
+action = "toggle_open"
+```
+
+- `key`: 名前付きキー `zenkaku_hankaku` / `eisu` / `kana` / `muhenkan` / `henkan` / `space` / `enter` / `escape` / `tab` / `backspace` / `delete`、または任意文字 `{ char = "x" }`。
+- `action`: `toggle_open`（ON/OFF 反転） / `to_alphanumeric`（英字へ） / `to_hiragana`（日本語へ） / `to_hiragana_only`（日本語へ、閉じない）。
+- `keymap` テーブル自体を書かなければ既定の割り当てになる。
+
+`SetConfig` 時に `Keymap::repair(MAX_KEYMAP_BINDINGS = 32)` が適用される:
+
+1. **予約キーを落とす** — `Ctrl`/`Win` + 英数字、`Alt` + 英数字、修飾なしの印字可能キー、修飾なしの `Space`/`Enter`/`Tab`/`Backspace`/`Delete`/`Escape`。これらを奪うとホストアプリの編集操作が壊れるため。`Ctrl+Space` は予約ではないので割り当て可能。
+2. **重複を落とす** — 同じキーの組は先勝ち。
+3. **件数を 32 に切る**。
+4. 結果が空になったら（全滅したら）既定の割り当てに戻す。日本語入力に到達できない状態を作らないため。
+
+GUI は保存前に `keymap_conflicts`（`Keymap::conflicts()`）で予約キーを問い合わせ、該当行に警告を出す。保存後の `Response::Config` には repair 後の内容が入っているので、画面はそれを再描画する。
+
+#### `exclusions`: 除外アプリ
+
+特定のアプリでは日本語入力に切り替わらないようにする。ゲーム・リモートデスクトップ・独自の補完を持つエディタなど、IME がキーを奪うと壊れるアプリのための逃げ道。
+
+```toml
+[exclusions]
+apps = ["notepad.exe", "*steam*", 'C:\\Games\\game.exe']
+```
+
+一致規則（`nayuta_proto::exclusion::AppExclusions`、全 OS で単体テスト済み）:
+
+- **大文字小文字を区別しない**。
+- 素の名前は**プロセス名**にだけ一致する（`notepad.exe`）。パスには一致しない。
+- `/` または `\` を含む、あるいは `.exe` / `.app` で終わるものは**実行ファイルパス**として扱い、パスの末尾一致で判定する。`C:\Games\game.exe` はインストール先が変わっても効く。
+- パスを書いても、そのファイル名だけの一致も同時に試す（ホストがプロセス名しか教えない場合があるため。そこで一致を諦めると除外が黙って効かなくなる）。
+- `*` が唯一のワイルドカード（任意の文字列）。`?` も使える。
+- `sanitized()` が空白除去・重複除去・`MAX_EXCLUSIONS = 128` 件への切り詰めを行う。
+
+**対応範囲**: Windows TSF と fcitx5 が対応する。IBus の `FocusIn` は D-Bus シグナルにアプリ情報を運ばないため未対応（`IBusEngine` の `FocusIn` は引数を取らない）。素の `IBus` でも `org.freedesktop.IBus` 側の情報で拡張できるが、現状は未実装である旨をここに明記しておく。
+
+- Windows: `GetForegroundWindow` → `GetWindowThreadProcessId` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW`。結果は HWND 単位でキャッシュし、フォーカスが動いたときだけ引き直す（キー入力ごとにプロセスを開かない。保護されたホストでは失敗も同じウィンドウのあいだ記憶する）。除外中はキーを一切奪わず、TSF の open 状態を閉じる。そのアプリを離れたら元の状態に戻す。
+- fcitx5: `InputContext::program()` / `programPath()` を FFI `nayuta_keymap_excludes_app` に渡す。除外中は `keyEvent` が即座に戻り、モードキーも奪わない。
 
 ---
 

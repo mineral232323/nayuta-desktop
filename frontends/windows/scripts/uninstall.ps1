@@ -40,6 +40,24 @@ function Assert-Administrator {
 
 Assert-Administrator
 
+Write-Step 'removing Nayuta from the Japanese keyboard list'
+try {
+    $Tip = '0411:{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B01}{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B02}'
+    $Langs = Get-WinUserLanguageList
+    $Changed = $false
+    foreach ($Lang in $Langs) {
+        if ($Lang.InputMethodTips.Remove($Tip)) {
+            $Changed = $true
+        }
+    }
+    if ($Changed) {
+        Set-WinUserLanguageList $Langs -Force
+    }
+}
+catch {
+    Write-Warning "could not remove Nayuta from the user language list: $_"
+}
+
 $Dll = Join-Path $InstallDir 'nayuta_tsf.dll'
 if (Test-Path -LiteralPath $Dll) {
     Write-Step "unregistering $Dll"

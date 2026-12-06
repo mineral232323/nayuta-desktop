@@ -4,6 +4,7 @@
 //! understands OS-independent logical keys (`docs/PROTOCOL.md` §2), so every frontend normalises
 //! its platform key codes here before any IPC happens.
 
+use nayuta_proto::keymap::KeyName;
 use nayuta_proto::{KeyCode, KeyEvent, Modifiers};
 
 /// `IBUS_SHIFT_MASK`.
@@ -107,6 +108,28 @@ pub fn translate(keyval: u32, state: u32) -> Option<KeyEvent> {
     }
     let code = code(keyval, modifiers.shift)?;
     Some(KeyEvent { code, modifiers })
+}
+
+/// Mode-key name for `keyval`, matching the shared `nayuta_proto::keymap` vocabulary.
+///
+/// This is the same normalisation the Windows TSF frontend does for VK codes, so one keymap in
+/// `config.toml` describes the same physical keys on every desktop.
+pub fn key_name(keyval: u32, shift: bool) -> Option<KeyName> {
+    use key::*;
+    let name = match keyval {
+        SPACE | KP_SPACE => KeyName::Space,
+        RETURN | KP_ENTER => KeyName::Enter,
+        ESCAPE => KeyName::Escape,
+        TAB | ISO_LEFT_TAB => KeyName::Tab,
+        BACKSPACE => KeyName::Backspace,
+        DELETE => KeyName::Delete,
+        MUHENKAN => KeyName::Muhenkan,
+        HENKAN => KeyName::Henkan,
+        HIRAGANA_KATAKANA => KeyName::ZenkakuHankaku,
+        EISU_TOGGLE => KeyName::Eisu,
+        _ => return printable(keyval, shift).map(KeyName::Char),
+    };
+    Some(name)
 }
 
 /// Logical key for `keyval`, or `None` when the IME ignores it.
