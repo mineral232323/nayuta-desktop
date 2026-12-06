@@ -58,7 +58,7 @@ nayuta-desktop/
 │   └── PROTOCOL.md             # IPC プロトコル・セッション状態機械・C ABI 仕様
 ├── crates/
 │   ├── nayuta-engine/          # 純粋変換エンジン（辞書, bigram, lattice, ONNX, オンライン学習）
-│   ├── nayuta-proto/           # OS非依存キー型・IPC Request/Response 型定義
+│   ├── nayuta-proto/           # OS非依存キー型・IPC Request/Response 型定義・モード切替キーマップ (`keymap`)・除外アプリ規則 (`exclusion`)
 │   ├── nayuta-session/         # ローマ字→かな変換・文節状態機械・ライブ変換状態
 │   ├── nayuta-daemon/          # 常駐サーバーバイナリ（UDS / Named Pipe）
 │   ├── nayuta-client/          # IPC クライアント（接続・自動起動・再接続）
