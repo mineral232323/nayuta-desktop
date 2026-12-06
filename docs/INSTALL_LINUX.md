@@ -58,8 +58,13 @@ curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/p
 
 ### 2. tar.gz から手動で
 
+リリースはすべて prerelease なので `releases/latest` は 404 を返します。atom フィードからタグを解決して
+から取得してください（`install.sh` も同じ方法を使っています）。
+
 ```bash
-curl -fLO https://github.com/mineral232323/nayuta-desktop/releases/latest/download/nayuta-linux-x64.tar.gz
+tag=$(curl -fsSL https://github.com/mineral232323/nayuta-desktop/releases.atom |
+      grep -m1 -oE 'releases/tag/[^"<]+' | sed 's|releases/tag/||')
+curl -fLO "https://github.com/mineral232323/nayuta-desktop/releases/download/$tag/nayuta-linux-x64.tar.gz"
 tar -xzf nayuta-linux-x64.tar.gz
 cd nayuta-linux-x64
 ./install.sh                      # ~/.local へ
@@ -69,8 +74,11 @@ cd nayuta-linux-x64
 ### 3. .deb（Debian / Ubuntu）
 
 ```bash
-curl -fLO https://github.com/mineral232323/nayuta-desktop/releases/latest/download/nayuta_0.1.0_amd64.deb
-sudo apt install ./nayuta_0.1.0_amd64.deb
+tag=$(curl -fsSL https://github.com/mineral232323/nayuta-desktop/releases.atom |
+      grep -m1 -oE 'releases/tag/[^"<]+' | sed 's|releases/tag/||')
+ver=${tag#v}
+curl -fLO "https://github.com/mineral232323/nayuta-desktop/releases/download/$tag/nayuta_${ver}_amd64.deb"
+sudo apt install "./nayuta_${ver}_amd64.deb"
 ```
 
 `apt` を使うと依存パッケージ（`libfcitx5core7` など）が自動で入ります。`dpkg -i` だけでは依存関係が

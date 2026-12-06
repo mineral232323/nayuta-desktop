@@ -20,8 +20,12 @@ curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/p
 `.deb` を使う場合:
 
 ```bash
-curl -fLO https://github.com/mineral232323/nayuta-desktop/releases/latest/download/nayuta_0.1.0_amd64.deb
-sudo apt install ./nayuta_0.1.0_amd64.deb
+# リリースは prerelease のみなので `releases/latest` は 404。atom フィードからタグを解決する
+tag=$(curl -fsSL https://github.com/mineral232323/nayuta-desktop/releases.atom |
+      grep -m1 -oE 'releases/tag/[^"<]+' | sed 's|releases/tag/||')
+ver=${tag#v}
+curl -fLO "https://github.com/mineral232323/nayuta-desktop/releases/download/$tag/nayuta_${ver}_amd64.deb"
+sudo apt install "./nayuta_${ver}_amd64.deb"
 ```
 
 インストール後は fcitx5 を再起動 (`fcitx5-remote -r`) し、`fcitx5-configtool` で「Nayuta」を追加して
