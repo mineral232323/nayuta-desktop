@@ -4,10 +4,10 @@
 # Starts a real `nayuta-daemon` on a temporary socket with the repository `assets/`, then runs the
 # in-process fcitx5 harness (tests/harness.cpp), which loads the freshly built addon into a real
 # `fcitx::Instance`, sends `k y o u Space Return` and friends, and asserts on the resulting
-# preedit / candidate window / committed text. Everything is isolated: the addon directory, the
-# XDG config/data/cache/runtime directories and the daemon socket live under target/e2e-fcitx5,
-# and bwrap is used to make the built module visible as /usr/lib/fcitx5 without touching the
-# user's installation.
+# preedit / candidate window / committed text. Everything is isolated: the XDG
+# config/data/cache/runtime directories and the daemon socket live under target/e2e-fcitx5, and the
+# addon definition in that tree names the freshly built module by absolute path (fcitx5 accepts
+# one), so the user's installation is never touched and no namespace sandbox is needed.
 #
 # Usage:
 #   scripts/test_e2e.sh              # build if needed, then run
@@ -107,14 +107,19 @@ done
 # Prerequisites
 # ---------------------------------------------------------------------------
 section "prerequisites"
+# fcitx5's addon module directory is <libdir>/fcitx5: /usr/lib/fcitx5 on Arch and Fedora,
+# /usr/lib/x86_64-linux-gnu/fcitx5 on Debian and Ubuntu. Only used to find libtestfrontend.so.
+FCITX5_ADDON_DIR="$(pkg-config --variable=libdir Fcitx5Core 2>/dev/null || echo /usr/lib)/fcitx5"
+
 missing=()
-for tool in bwrap g++ pkg-config cmake timeout nm nproc; do
+for tool in g++ pkg-config cmake timeout nm nproc; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 for pc in Fcitx5Core Fcitx5Utils Fcitx5Module; do
   pkg-config --exists "$pc" 2>/dev/null || missing+=("$pc.pc")
 done
-[ -f /usr/lib/fcitx5/libtestfrontend.so ] || missing+=("/usr/lib/fcitx5/libtestfrontend.so")
+[ -f "$FCITX5_ADDON_DIR/libtestfrontend.so" ] ||
+  missing+=("$FCITX5_ADDON_DIR/libtestfrontend.so (fcitx5-modules / fcitx5 package)")
 [ -d "$ROOT/assets/dict" ] || missing+=("assets (scripts/setup_assets.sh)")
 [ -f "$ROOT/target/debug/nayuta-daemon" ] || missing+=("target/debug/nayuta-daemon (cargo build)")
 
@@ -152,10 +157,10 @@ fi
 ok "module: ${ADDON_SO#$ROOT/}"
 
 if ! nm -D --defined-only "$ADDON_SO" 2>/dev/null |
-  grep -q "fcitx_addon_factory_instance_nayuta"; then
-  die "$ADDON_SO does not export fcitx_addon_factory_instance_nayuta"
+  grep -qE "fcitx_addon_factory_instance(_nayuta)?$"; then
+  die "$ADDON_SO exports no fcitx_addon_factory_instance entry point"
 fi
-ok "symbol: fcitx_addon_factory_instance_nayuta"
+ok "symbol: fcitx_addon_factory_instance factory entry point"
 
 if nm -D -u "$ADDON_SO" 2>/dev/null | grep -q "nayuta_client_new"; then
   die "the FFI library is not linked statically into $ADDON_SO"
@@ -183,23 +188,19 @@ section "test tree"
 rm -rf "$WORK" "$LOGS"
 mkdir -p "$WORK/lib" "$WORK/bin" "$WORK/cfg/fcitx5" \
   "$WORK/data/fcitx5/addon" "$WORK/data/fcitx5/inputmethod" \
-  "$WORK/home" "$WORK/run" "$WORK/cache" "$WORK/daemon-data" \
-  "$WORK/share-addon" "$WORK/share-inputmethod" "$LOGS"
+  "$WORK/home" "$WORK/run" "$WORK/cache" "$WORK/daemon-data" "$LOGS"
 chmod 700 "$WORK/run"
 
-# /usr/lib/fcitx5 is copied (hardlinks when possible) and only the addon module is replaced, so
-# the user's installation is never modified.
-cp -al /usr/lib/fcitx5/. "$WORK/lib/" 2>/dev/null || cp -a /usr/lib/fcitx5/. "$WORK/lib/"
+# The addon definition is written, not copied, so `Library` points at the module built here. fcitx5
+# appends ".so" and resolves an absolute path as-is, so `$WORK/lib/nayuta` loads exactly this file
+# and the system-wide install (if the developer has one) is shadowed rather than replaced.
 cp "$ADDON_SO" "$WORK/lib/nayuta.so"
-cp "$CONF" "$WORK/data/fcitx5/addon/nayuta.conf"
+sed -e "s|^Library=.*|Library=$WORK/lib/nayuta|" "$CONF" \
+  >"$WORK/data/fcitx5/addon/nayuta.conf"
+# testfrontend comes from the distro package; the harness enables it by name.
 cp "$TESTFRONTEND_CONF" "$WORK/data/fcitx5/addon/testfrontend.conf"
 cp "$IM_CONF" "$WORK/data/fcitx5/inputmethod/nayuta.conf"
 cp "$PROFILE" "$WORK/cfg/fcitx5/profile"
-# Hide the system-wide Nayuta definitions (another build of this IME is installed on this host)
-# while keeping every other addon / input method definition available.
-cp -a /usr/share/fcitx5/addon/. "$WORK/share-addon/" 2>/dev/null || true
-cp -a /usr/share/fcitx5/inputmethod/. "$WORK/share-inputmethod/" 2>/dev/null || true
-rm -f "$WORK/share-addon/nayuta.conf" "$WORK/share-inputmethod/nayuta.conf"
 ok "isolated addon / config / data / runtime directories"
 
 # ---------------------------------------------------------------------------
@@ -235,30 +236,26 @@ ok "nayuta-daemon listening on ${SOCKET#$ROOT/} (pid $DAEMON_PID)"
 # Run the fcitx5 harness
 # ---------------------------------------------------------------------------
 section "headless fcitx5 + addon"
-HARNESS_ARGS=(
-  bwrap --dev-bind / /
-  --bind "$WORK/lib" /usr/lib/fcitx5
-  --bind "$WORK/share-addon" /usr/share/fcitx5/addon
-  --bind "$WORK/share-inputmethod" /usr/share/fcitx5/inputmethod
-  --setenv XDG_CONFIG_HOME "$WORK/cfg"
-  --setenv XDG_DATA_HOME "$WORK/data"
-  --setenv XDG_CACHE_HOME "$WORK/cache"
-  --setenv XDG_RUNTIME_DIR "$WORK/run"
-  --setenv HOME "$WORK/home"
-  --setenv LANG C.UTF-8
-  --setenv NAYUTA_SOCKET_PATH "$SOCKET"
-  --setenv NAYUTA_ASSETS_DIR "$ROOT/assets"
-  --setenv NAYUTA_LIVE_CONVERSION_MS "$LIVE_MS"
-  --unsetenv DBUS_SESSION_BUS_ADDRESS
-  --chdir "$ROOT"
-)
-
+# The XDG directories are redirected, so the addon definitions come from the isolated tree while
+# every other addon still resolves through the default /usr/share/fcitx5.
 status=0
-timeout "$TIMEOUT_SEC" "${HARNESS_ARGS[@]}" "$HARNESS_BIN" \
-  --wait-engine-ms "$ENGINE_WAIT_MS" \
-  --engine-timeout-ms "$ENGINE_TIMEOUT_MS" \
-  --live-ms "$LIVE_MS" \
-  >"$LOGS/harness.out" 2>"$LOGS/harness.err" || status=$?
+(
+  cd "$ROOT"
+  exec env \
+    XDG_CONFIG_HOME="$WORK/cfg" \
+    XDG_DATA_HOME="$WORK/data" \
+    XDG_CACHE_HOME="$WORK/cache" \
+    XDG_RUNTIME_DIR="$WORK/run" \
+    HOME="$WORK/home" \
+    LANG=C.UTF-8 \
+    NAYUTA_SOCKET_PATH="$SOCKET" \
+    NAYUTA_ASSETS_DIR="$ROOT/assets" \
+    NAYUTA_LIVE_CONVERSION_MS="$LIVE_MS" \
+    timeout "$TIMEOUT_SEC" "$HARNESS_BIN" \
+    --wait-engine-ms "$ENGINE_WAIT_MS" \
+    --engine-timeout-ms "$ENGINE_TIMEOUT_MS" \
+    --live-ms "$LIVE_MS"
+) >"$LOGS/harness.out" 2>"$LOGS/harness.err" || status=$?
 cat "$LOGS/harness.out"
 if [ "$status" -eq 124 ]; then
   echo "  (timeout: ${TIMEOUT_SEC}s)" >&2

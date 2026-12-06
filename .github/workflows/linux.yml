@@ -1,0 +1,349 @@
+name: Linux
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master, mineral232323/feature-linux-distribution-packages]
+    tags: ["v*"]
+    # No `paths:` here: GitHub applies path filters to tag pushes too, so a release tag whose
+    # commit did not touch these files would silently skip the build and the Release step.
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "frontends/fcitx5/**"
+      - "frontends/ibus/**"
+      - "apps/nayuta-settings/**"
+      - "packaging/linux/**"
+      - "docs/INSTALL_LINUX.md"
+      - ".github/workflows/linux.yml"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  # Upstream repository whose latest release APK carries the dictionary and model assets.
+  ASSET_SOURCE_REPO: mineral232323/nayuta
+  ONNXRUNTIME_VERSION: 1.31.1
+
+jobs:
+  build:
+    name: build and package (x86_64)
+    # Ubuntu 24.04 = glibc 2.39 + fcitx5 5.1, the oldest supported target. Building here keeps the
+    # addon loadable on Debian 13, Ubuntu 24.04/24.10/25.04 and later.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev \
+            fcitx5 fcitx5-modules fcitx5-modules-dev \
+            libgtk-3-dev libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev \
+            librsvg2-dev \
+            binutils dbus-x11
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64
+          workspaces: |
+            .
+            apps/nayuta-settings
+
+      - name: Test core crates, the IBus engine and the fcitx5 FFI crate
+        run: >
+          cargo test
+          --package nayuta-engine
+          --package nayuta-proto
+          --package nayuta-session
+          --package nayuta-daemon
+          --package nayuta-client
+          --package nayuta-client-ffi
+          --package nayuta-cli
+          --package nayuta-ibus
+
+      - name: Clippy (all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Fetch dictionary and model assets from the upstream APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          download="$RUNNER_TEMP/nayuta-apk"
+          mkdir -p "$download"
+
+          # The APK is a zip; download it from the latest release (including pre-releases) of the
+          # upstream repository and keep only what the desktop engine loads.
+          latest_tag="$(gh release list --repo "$ASSET_SOURCE_REPO" --limit 1 --json tagName -q '.[0].tagName')"
+          [ -n "$latest_tag" ] || { echo "no release found in $ASSET_SOURCE_REPO" >&2; exit 1; }
+          echo "downloading the APK from $ASSET_SOURCE_REPO ($latest_tag)"
+          gh release download "$latest_tag" --repo "$ASSET_SOURCE_REPO" --pattern '*.apk' \
+            --dir "$download" --clobber
+
+          apk="$(find "$download" -name '*.apk' | head -n1)"
+          [ -n "$apk" ] || { echo "no .apk in the latest release of $ASSET_SOURCE_REPO" >&2; exit 1; }
+          echo "using $apk"
+          unzip -q -o "$apk" -d "$download/extracted"
+
+          mkdir -p assets
+          for sub in dict model; do
+            [ -d "$download/extracted/assets/$sub" ] ||
+              { echo "the APK has no assets/$sub" >&2; exit 1; }
+            cp -R "$download/extracted/assets/$sub" "assets/$sub"
+          done
+          [ -f assets/dict/lexicon.ndict ] || { echo "assets/dict/lexicon.ndict is missing" >&2; exit 1; }
+          du -sh assets/dict assets/model
+
+      - name: Fetch libonnxruntime.so (linux-x64)
+        run: |
+          set -euo pipefail
+          nupkg="$RUNNER_TEMP/microsoft.ml.onnxruntime.$ONNXRUNTIME_VERSION.nupkg"
+          url="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ONNXRUNTIME_VERSION/microsoft.ml.onnxruntime.$ONNXRUNTIME_VERSION.nupkg"
+          echo "downloading $url"
+          curl -fsSL --retry 3 -o "$nupkg" "$url"
+          mkdir -p "$RUNNER_TEMP/onnxruntime"
+          unzip -q -o -j "$nupkg" 'runtimes/linux-x64/native/libonnxruntime.so' \
+            -d "$RUNNER_TEMP/onnxruntime"
+          ls -l "$RUNNER_TEMP/onnxruntime/libonnxruntime.so"
+          echo "NAYUTA_ORT_LIB=$RUNNER_TEMP/onnxruntime/libonnxruntime.so" >>"$GITHUB_ENV"
+
+      - name: Build the bundle
+        env:
+          NAYUTA_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
+        run: packaging/linux/build-bundle.sh
+
+      - name: Smoke test the bundle (daemon + conversion, tar layout)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/smoke"
+          rm -rf "$work"
+          mkdir -p "$work/data" "$work/run"
+          chmod 700 "$work/run"
+
+          # Nothing is installed, and deliberately no NAYUTA_* variables are set: the binaries must
+          # find the assets through <exe>/../share/nayuta/assets and libonnxruntime.so through
+          # <exe>/../lib/nayuta on their own, which is what the bundle layout promises.
+          prefix="$PWD/dist/nayuta-linux-x64"
+          socket="$work/run/daemon.sock"
+          test ! -e /usr/share/nayuta || { echo "unexpected system-wide assets" >&2; exit 1; }
+
+          "$prefix/bin/nayuta-daemon" --socket "$socket" --data "$work/data" \
+            >"$work/daemon.log" 2>&1 &
+          daemon_pid=$!
+          trap 'kill $daemon_pid 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 600); do
+            [ -S "$socket" ] && break
+            kill -0 "$daemon_pid" 2>/dev/null || { cat "$work/daemon.log"; exit 1; }
+            sleep 0.1
+          done
+          [ -S "$socket" ] || { echo "the daemon did not bind $socket" >&2; cat "$work/daemon.log"; exit 1; }
+
+          # The engine loads the dictionary and the scorer asynchronously after binding the socket.
+          ready=0
+          for _ in $(seq 1 600); do
+            NAYUTA_SOCKET_PATH="$socket" "$prefix/bin/nayuta-cli" daemon-status >"$work/status.txt" 2>&1 || true
+            if grep -qE '^engine: +ready' "$work/status.txt"; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          cat "$work/status.txt"
+          [ "$ready" -eq 1 ] || { echo "the engine never became ready" >&2; cat "$work/daemon.log"; exit 1; }
+          grep -qE '^scorer: +true' "$work/status.txt" ||
+            { echo "the scorer did not load (onnxruntime?)" >&2; cat "$work/daemon.log"; exit 1; }
+          grep -q 'ONNX Runtime loaded from ' "$work/daemon.log" ||
+            { echo "onnxruntime was not loaded" >&2; cat "$work/daemon.log"; exit 1; }
+
+          # The CLI takes kana; romaji is converted by the frontends (see the e2e harness).
+          "$prefix/bin/nayuta-cli" convert --text きょう | tee "$work/convert.txt"
+          head -n1 "$work/convert.txt" | grep -qx "今日" ||
+            { echo "きょう did not convert to 今日" >&2; cat "$work/daemon.log"; exit 1; }
+
+          # Every shipped ELF object resolves its libraries in the bundle.
+          for so in "$prefix/lib/fcitx5/nayuta.so" "$prefix/lib/nayuta/libonnxruntime.so"; do
+            if ldd "$so" | grep -q "not found"; then
+              ldd "$so"
+              exit 1
+            fi
+          done
+          echo "OK"
+
+      - name: Install into a temporary prefix with install.sh
+        run: |
+          set -euo pipefail
+          prefix="$RUNNER_TEMP/prefix"
+          rm -rf "$prefix"
+          ./dist/nayuta-linux-x64/install.sh --prefix "$prefix"
+
+          test -x "$prefix/bin/nayuta-daemon"
+          test -f "$prefix/lib/fcitx5/nayuta.so"
+          test -f "$prefix/lib/nayuta/libonnxruntime.so"
+          test -f "$prefix/share/nayuta/assets/dict/lexicon.ndict"
+          test -f "$prefix/share/nayuta/install-manifest.txt"
+
+          # A custom prefix records an absolute addon path so fcitx5 finds the module.
+          grep -qx "Library=$prefix/lib/fcitx5/nayuta" "$prefix/share/fcitx5/addon/nayuta.conf"
+          grep -q "<exec>$prefix/bin/ibus-engine-nayuta --ibus</exec>" \
+            "$prefix/share/ibus/component/nayuta.xml"
+          grep -qx "Exec=$prefix/bin/nayuta-settings" \
+            "$prefix/share/applications/nayuta-settings.desktop"
+
+          # Everything the manifest lists exists; uninstall removes exactly those files.
+          while IFS= read -r path; do
+            case "$path" in prefix=*|"") continue ;; esac
+            test -e "$path" || { echo "missing installed path: $path" >&2; exit 1; }
+          done <"$prefix/share/nayuta/install-manifest.txt"
+
+          "$prefix/share/nayuta/uninstall.sh" --prefix "$prefix"
+          test ! -e "$prefix/bin/nayuta-daemon"
+          test ! -e "$prefix/lib/fcitx5/nayuta.so"
+          test ! -e "$prefix/share/fcitx5/addon/nayuta.conf"
+          echo "OK"
+
+      - name: Build the .deb
+        env:
+          NAYUTA_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
+        run: |
+          set -euo pipefail
+          packaging/linux/build-deb.sh
+          deb="dist/nayuta_$(echo "${NAYUTA_VERSION#v}")_amd64.deb"
+
+          # Inspect the package without installing it into the runner.
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb" | tee /tmp/contents.txt
+          for path in \
+            ./usr/bin/nayuta-daemon \
+            ./usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so \
+            ./usr/lib/nayuta/libonnxruntime.so \
+            ./usr/share/nayuta/assets/dict/lexicon.ndict \
+            ./usr/share/fcitx5/addon/nayuta.conf \
+            ./usr/share/ibus/component/nayuta.xml; do
+            grep -q " $path\$" /tmp/contents.txt || { echo "the .deb lacks $path" >&2; exit 1; }
+          done
+
+          # Install it for real: this is what users do.
+          sudo apt-get install -y "./$deb"
+          test -f /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so
+          test -f /usr/share/nayuta/assets/dict/lexicon.ndict
+          grep -qx "Library=nayuta" /usr/share/fcitx5/addon/nayuta.conf
+          dpkg --verify nayuta || true
+
+          # The installed addon resolves its libraries and exports the fcitx5 factory entry point.
+          nm -D --defined-only /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so |
+            grep -qE "fcitx_addon_factory_instance(_nayuta)?$"
+          if ldd /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so | grep -q "not found"; then
+            ldd /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so
+            exit 1
+          fi
+
+          # The real load test. The shipped addon is OnDemand=True (fcitx5 only dlopen()s it when
+          # the user actually selects Nayuta), so the throwaway tree gets an eager copy: if the
+          # library name, its location, or the fcitx5 ABI were wrong, this is where it shows up.
+          rm -rf "$RUNNER_TEMP/fcitx"
+          mkdir -p "$RUNNER_TEMP/fcitx"/{cfg/fcitx5,data/fcitx5/addon,data/fcitx5/inputmethod,run,home}
+          chmod 700 "$RUNNER_TEMP/fcitx/run"
+          # A profile that already has Nayuta selected, written without heredoc indentation.
+          {
+            printf '%s\n' '[Groups/0]' 'Name=Default' 'Default Layout=us' 'DefaultIM=nayuta'
+            printf '%s\n' '[Groups/0/Items/0]' 'Name=keyboard-us' 'Layout='
+            printf '%s\n' '[Groups/0/Items/1]' 'Name=nayuta' 'Layout='
+            printf '%s\n' '[GroupOrder]' '0=Default'
+          } >"$RUNNER_TEMP/fcitx/cfg/fcitx5/profile"
+          sed 's|^OnDemand=.*|OnDemand=False|' \
+            /usr/share/fcitx5/addon/nayuta.conf >"$RUNNER_TEMP/fcitx/data/fcitx5/addon/nayuta.conf"
+          cp /usr/share/fcitx5/inputmethod/nayuta.conf \
+            "$RUNNER_TEMP/fcitx/data/fcitx5/inputmethod/nayuta.conf"
+          # A session bus is required, otherwise the dbus addon aborts startup before the input
+          # method table is built.
+          dbus-run-session -- env \
+            XDG_CONFIG_HOME="$RUNNER_TEMP/fcitx/cfg" \
+            XDG_DATA_HOME="$RUNNER_TEMP/fcitx/data" \
+            XDG_RUNTIME_DIR="$RUNNER_TEMP/fcitx/run" \
+            HOME="$RUNNER_TEMP/fcitx/home" \
+            timeout -s TERM 25 fcitx5 --verbose '*=5' \
+            >"$RUNNER_TEMP/fcitx/log" 2>&1 || true
+          grep -i "nayuta" "$RUNNER_TEMP/fcitx/log" | head -5
+          if ! grep -q "Loaded addon nayuta" "$RUNNER_TEMP/fcitx/log"; then
+            echo "fcitx5 did not load the nayuta addon" >&2
+            tail -40 "$RUNNER_TEMP/fcitx/log"
+            exit 1
+          fi
+
+          # Make sure the profile was actually parsed, so the check below is meaningful.
+          grep -q "input method(s) in addon" "$RUNNER_TEMP/fcitx/log" ||
+            { echo "fcitx5 never built the input method table" >&2; tail -40 "$RUNNER_TEMP/fcitx/log"; exit 1; }
+
+          # The entry from share/fcitx5/inputmethod/nayuta.conf must resolve, or Nayuta never
+          # becomes selectable: fcitx5 drops unknown profile items with this warning.
+          if grep -q "Group Item nayuta .* is not valid" "$RUNNER_TEMP/fcitx/log"; then
+            echo "fcitx5 rejected the nayuta input method entry" >&2
+            tail -40 "$RUNNER_TEMP/fcitx/log"
+            exit 1
+          fi
+
+          sudo apt-get remove -y nayuta
+          echo "OK"
+
+      - name: Run the fcitx5 end-to-end harness
+        run: |
+          set -euo pipefail
+          # Needs a debug daemon; the harness drives a real fcitx::Instance through the addon.
+          cargo build -p nayuta-daemon
+          bash frontends/fcitx5/scripts/test_e2e.sh --build
+
+      - name: Check the tarball
+        run: |
+          set -euo pipefail
+          # build-bundle.sh writes the archive that the curl one-liner downloads. List it once:
+          # `tar | grep -q` makes grep exit early, which breaks the pipe and trips `set -o pipefail`.
+          ls -lh dist/*.tar.gz dist/*.deb
+          tar -tzf dist/nayuta-linux-x64.tar.gz >"$RUNNER_TEMP/tarball.txt"
+          for path in \
+            nayuta-linux-x64/install.sh \
+            nayuta-linux-x64/uninstall.sh \
+            nayuta-linux-x64/bin/nayuta-daemon \
+            nayuta-linux-x64/lib/fcitx5/nayuta.so \
+            nayuta-linux-x64/share/nayuta/assets/dict/lexicon.ndict; do
+            grep -qx "$path" "$RUNNER_TEMP/tarball.txt" || { echo "the tarball lacks $path" >&2; exit 1; }
+          done
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nayuta-linux-x64
+          path: |
+            dist/nayuta-linux-x64.tar.gz
+            dist/nayuta_*_amd64.deb
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          # Create the release if it does not exist yet (the Windows job may get there first),
+          # then attach both deliverables.
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            if printf '%s' "$tag" | grep -q -- '-'; then
+              gh release create "$tag" --title "$tag" --generate-notes --prerelease
+            else
+              gh release create "$tag" --title "$tag" --generate-notes
+            fi
+          fi
+          gh release upload "$tag" dist/nayuta-linux-x64.tar.gz dist/nayuta_*_amd64.deb --clobber
