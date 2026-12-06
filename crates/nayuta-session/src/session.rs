@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use nayuta_engine::{Converter, BERT_MAX_CANDIDATES};
+use nayuta_engine::{initial_segment_index, next_segment_index, Converter, BERT_MAX_CANDIDATES};
 use nayuta_proto::{
     AutoEnglishConfig, CandidateList, EngineStatus, InputMode, KeyCode, KeyEvent, NayutaConfig,
     PreeditSpan, PreeditStyle, UiUpdate,
@@ -95,7 +95,7 @@ pub enum SessionState {
 }
 
 /// One word of the converted sentence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     /// Start index in the reading (characters).
     pub start: usize,
@@ -105,6 +105,8 @@ pub struct Segment {
     pub candidates: Vec<String>,
     /// Whether the engine flagged this segment as a probable mis-conversion.
     pub ambiguous: bool,
+    /// Ambiguity score from the engine (larger means less certain; `-inf` when certain).
+    pub ambiguity_score: f32,
 }
 
 impl Segment {
@@ -158,6 +160,8 @@ pub struct Session {
     auto_english: AutoEnglishMode,
     auto_return_to_japanese: bool,
     online_learning: bool,
+    ambiguous_focus: bool,
+    live_ambiguous_candidates: bool,
     /// Whether the current `LatinComposing` session was entered automatically (from lowercase
     /// `AutoEnglishMode::Auto`) rather than explicitly via `Shift + letter`.
     auto_latin: bool,
@@ -179,6 +183,8 @@ impl fmt::Debug for Session {
             .field("auto_english", &self.auto_english)
             .field("auto_return_to_japanese", &self.auto_return_to_japanese)
             .field("online_learning", &self.online_learning)
+            .field("ambiguous_focus", &self.ambiguous_focus)
+            .field("live_ambiguous_candidates", &self.live_ambiguous_candidates)
             .field("auto_latin", &self.auto_latin)
             .field("mode", &self.mode)
             .finish()
@@ -250,6 +256,8 @@ impl Session {
             auto_english,
             auto_return_to_japanese: true,
             online_learning: true,
+            ambiguous_focus: true,
+            live_ambiguous_candidates: false,
             auto_latin: false,
             mode: InputMode::Hiragana,
         }
@@ -272,6 +280,8 @@ impl Session {
         self.auto_english = config.auto_english.into();
         self.auto_return_to_japanese = config.auto_return_to_japanese;
         self.online_learning = config.online_learning;
+        self.ambiguous_focus = config.ambiguous_focus;
+        self.live_ambiguous_candidates = config.live_ambiguous_candidates;
     }
 
     /// Configured live-conversion delay in milliseconds.
@@ -292,6 +302,26 @@ impl Session {
     /// Updates the auto-English mode.
     pub fn set_auto_english_mode(&mut self, mode: AutoEnglishMode) {
         self.auto_english = mode;
+    }
+
+    /// Whether entering conversion focuses the first ambiguous segment automatically.
+    pub fn ambiguous_focus(&self) -> bool {
+        self.ambiguous_focus
+    }
+
+    /// Updates automatic focus on ambiguous segments when entering conversion.
+    pub fn set_ambiguous_focus(&mut self, enabled: bool) {
+        self.ambiguous_focus = enabled;
+    }
+
+    /// Whether live conversion opens candidates automatically when an ambiguous segment exists.
+    pub fn live_ambiguous_candidates(&self) -> bool {
+        self.live_ambiguous_candidates
+    }
+
+    /// Updates automatic candidate display for ambiguous segments after live conversion.
+    pub fn set_live_ambiguous_candidates(&mut self, enabled: bool) {
+        self.live_ambiguous_candidates = enabled;
     }
 
     /// Current state.
@@ -398,6 +428,9 @@ impl Session {
             return self.composing_ui(true).live_after(None);
         }
 
+        if self.live_ambiguous_candidates && self.has_ambiguous_segment() {
+            self.focus_initial_segment(true);
+        }
         self.state = SessionState::LiveConverted;
         self.current_ui(true)
     }
@@ -412,6 +445,10 @@ impl Session {
         match self.state {
             SessionState::Idle | SessionState::LatinComposing => self.current_ui(false),
             SessionState::SegmentConverting => {
+                self.pick_candidate_index(index, surrounding_context, converter)
+            }
+            SessionState::LiveConverted if self.has_live_candidates() => {
+                self.state = SessionState::SegmentConverting;
                 self.pick_candidate_index(index, surrounding_context, converter)
             }
             SessionState::LiveConverted | SessionState::Composing => {
@@ -667,10 +704,18 @@ impl Session {
         if key.modifiers.has_command() {
             return self.current_ui(false);
         }
+        let has_live_candidates = self.has_live_candidates();
+        let shift = key.modifiers.shift;
         match &key.code {
-            KeyCode::Char(c) if self.shift_latin && is_latin_trigger(*c, key.modifiers.shift) => {
+            KeyCode::Char(c) if self.shift_latin && is_latin_trigger(*c, shift) => {
                 let text = self.commit_segments(context(surrounding_context), converter);
-                self.enter_latin(latin_char(*c, key.modifiers.shift), Some(text))
+                self.enter_latin(latin_char(*c, shift), Some(text))
+            }
+            KeyCode::Char(c)
+                if has_live_candidates && c.is_ascii_digit() && !shift && *c != '0' =>
+            {
+                self.state = SessionState::SegmentConverting;
+                self.key_segment(key, surrounding_context, converter)
             }
             KeyCode::Char(c) if is_typing_char(*c, key) => {
                 // Typing through a live conversion returns to Composing without committing.
@@ -686,21 +731,32 @@ impl Session {
                 text.push(*c);
                 self.commit_ui(text, true)
             }
-            KeyCode::Enter if key.modifiers.shift => self.commit_reading_as_hiragana(),
+            KeyCode::Enter if shift => self.commit_reading_as_hiragana(),
             KeyCode::Enter => {
                 let text = self.commit_segments(context(surrounding_context), converter);
                 self.commit_ui(text, true)
             }
+            KeyCode::Space
+            | KeyCode::Down
+            | KeyCode::PageDown
+            | KeyCode::Up
+            | KeyCode::PageUp
+            | KeyCode::Right
+            | KeyCode::Left
+            | KeyCode::Tab
+                if has_live_candidates =>
+            {
+                self.state = SessionState::SegmentConverting;
+                self.key_segment(key, surrounding_context, converter)
+            }
             KeyCode::Space | KeyCode::Down => {
                 self.state = SessionState::SegmentConverting;
-                self.focused = 0;
+                self.focus_initial_segment(self.ambiguous_focus);
                 self.current_ui(true)
             }
             KeyCode::Tab => {
                 self.state = SessionState::SegmentConverting;
-                self.focused = self
-                    .first_ambiguous(0)
-                    .unwrap_or(0);
+                self.focus_initial_segment(true);
                 self.current_ui(true)
             }
             KeyCode::Escape | KeyCode::Backspace | KeyCode::Muhenkan => {
@@ -943,6 +999,7 @@ impl Session {
             end: len,
             candidates,
             ambiguous: false,
+            ambiguity_score: f32::NEG_INFINITY,
         }];
         self.selected = vec![0];
         self.focused = 0;
@@ -989,6 +1046,7 @@ impl Session {
                 end: len,
                 candidates,
                 ambiguous: false,
+                ambiguity_score: f32::NEG_INFINITY,
             }];
             self.selected = vec![0];
             self.focused = 0;
@@ -1063,6 +1121,7 @@ impl Session {
         }
         self.adopt_segments(engine_segments, converter);
         self.inject_english_candidates(converter);
+        self.focus_initial_segment(self.ambiguous_focus);
         self.state = SessionState::SegmentConverting;
         self.current_ui(true)
     }
@@ -1092,6 +1151,7 @@ impl Session {
                     end,
                     candidates,
                     ambiguous: engine.ambiguous,
+                    ambiguity_score: engine.ambiguity_score,
                 });
             }
         }
@@ -1123,6 +1183,7 @@ impl Session {
             // The engine's ambiguity score is not recomputed for hand-edited spans; erring on the
             // side of "certain" keeps the ambiguity jump predictable after a resize.
             slot.ambiguous = false;
+            slot.ambiguity_score = f32::NEG_INFINITY;
         }
         if let Some(selected) = self.selected.get_mut(index) {
             *selected = 0;
@@ -1176,6 +1237,7 @@ impl Session {
                     end: old_end,
                     candidates: Vec::new(),
                     ambiguous: false,
+                    ambiguity_score: f32::NEG_INFINITY,
                 },
             );
             self.selected.insert(next, 0);
@@ -1200,8 +1262,20 @@ impl Session {
         };
     }
 
-    fn first_ambiguous(&self, from: usize) -> Option<usize> {
-        (from..self.segments.len()).find(|index| self.segments[*index].ambiguous)
+    fn has_ambiguous_segment(&self) -> bool {
+        self.segments.iter().any(|segment| segment.ambiguous)
+    }
+
+    fn has_live_candidates(&self) -> bool {
+        self.state == SessionState::LiveConverted
+            && self.live_ambiguous_candidates
+            && self.has_ambiguous_segment()
+    }
+
+    fn focus_initial_segment(&mut self, ambiguous_focus: bool) {
+        let ambiguous: Vec<bool> = self.segments.iter().map(|s| s.ambiguous).collect();
+        let scores: Vec<f32> = self.segments.iter().map(|s| s.ambiguity_score).collect();
+        self.focused = initial_segment_index(&ambiguous, &scores, ambiguous_focus);
     }
 
     /// Moves the focus to the next/previous ambiguous segment, else the next/previous segment.
@@ -1251,22 +1325,14 @@ impl Session {
             let text = self.commit_segments(context(surrounding_context), converter);
             return self.commit_ui(text, true);
         }
-        let next_ambiguous = self
-            .segments
-            .iter()
-            .enumerate()
-            .skip(self.focused + 1)
-            .find(|(_, segment)| segment.ambiguous)
-            .map(|(index, _)| index);
-        if let Some(next) = next_ambiguous {
+        let ambiguous: Vec<bool> = self.segments.iter().map(|s| s.ambiguous).collect();
+        if let Some(next) = next_segment_index(self.focused, &ambiguous, self.ambiguous_focus) {
             self.focused = next;
-        } else if self.focused + 1 < self.segments.len() {
-            self.focused += 1;
+            self.segment_ui(true)
         } else {
             let text = self.commit_segments(context(surrounding_context), converter);
-            return self.commit_ui(text, true);
+            self.commit_ui(text, true)
         }
-        self.segment_ui(true)
     }
 
     /// Joins the selected surfaces, learns every segment and returns to `Idle`.
@@ -1368,6 +1434,7 @@ impl Session {
             SessionState::Idle => self.empty_ui(handled),
             SessionState::Composing => self.composing_ui(handled),
             SessionState::LatinComposing => self.latin_ui(handled),
+            SessionState::LiveConverted if self.has_live_candidates() => self.segment_ui(handled),
             SessionState::LiveConverted => self.segments_ui(handled, None),
             SessionState::SegmentConverting => self.segment_ui(handled),
         }
@@ -1428,13 +1495,12 @@ impl Session {
     }
 
     fn segment_preedit(&self) -> Vec<PreeditSpan> {
+        let show_focus = self.state == SessionState::SegmentConverting || self.has_live_candidates();
         self.segments
             .iter()
             .enumerate()
             .map(|(index, segment)| {
-                let style = if self.state == SessionState::SegmentConverting
-                    && index == self.focused
-                {
+                let style = if show_focus && index == self.focused {
                     PreeditStyle::Selected
                 } else if segment.ambiguous {
                     PreeditStyle::Ambiguous

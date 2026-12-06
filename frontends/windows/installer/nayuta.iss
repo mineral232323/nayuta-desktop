@@ -10,7 +10,12 @@
 ; The output lands in dist\NayutaSetup-x64.exe (see [Setup] OutputDir).
 
 #define AppName "Nayuta"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+#ifndef AppNumericVersion
+  #define AppNumericVersion "0.1.0.0"
+#endif
 #define AppPublisher "Nayuta"
 #define AppExeName "nayuta-settings.exe"
 #define DaemonExeName "nayuta-daemon.exe"
@@ -30,7 +35,7 @@ AppId={{6F1D2C0B-7E4A-4B36-9C1E-2A5D8F3B7C41}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

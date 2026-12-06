@@ -35,5 +35,5 @@ pub use types::{
     PROTOCOL_VERSION,
 };
 
-/// Crate version.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Application/release version (from `NAYUTA_VERSION` at build time, falling back to crate version).
+pub const VERSION: &str = env!("NAYUTA_BUILD_VERSION");

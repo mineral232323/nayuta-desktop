@@ -13,6 +13,10 @@ use std::time::Duration;
 use nayuta_client::{ClientConfig, NayutaClient};
 use nayuta_proto::keymap::{Chord, Keymap};
 use nayuta_proto::{default_config_path, default_endpoint, EngineStatus, NayutaConfig, Response};
+use nayuta_updater::{
+    apply_update as run_apply_update, check_for_updates, UpdateApplyResult, UpdateCheckResult,
+    UpdaterConfig,
+};
 use serde::Serialize;
 
 const CONFIG_HEADER: &str = "# Nayuta desktop IME configuration\n\
@@ -40,6 +44,7 @@ struct AppStatePayload {
     daemon_error: Option<String>,
     endpoint: String,
     config_path: String,
+    current_version: String,
     status: Option<StatusPayload>,
     config: NayutaConfig,
     user_dict: Vec<DictEntry>,
@@ -149,6 +154,7 @@ fn get_state() -> Result<AppStatePayload, String> {
                 daemon_error: None,
                 endpoint,
                 config_path: config_path.display().to_string(),
+                current_version: nayuta_proto::VERSION.to_string(),
                 status,
                 config,
                 user_dict,
@@ -160,6 +166,7 @@ fn get_state() -> Result<AppStatePayload, String> {
             daemon_error: Some(err),
             endpoint,
             config_path: config_path.display().to_string(),
+            current_version: nayuta_proto::VERSION.to_string(),
             status: None,
             config: load_config_offline(&config_path),
             user_dict: Vec::new(),
@@ -259,6 +266,51 @@ fn restart_daemon() -> Result<(), String> {
     connect_daemon().map(|_| ())
 }
 
+#[tauri::command]
+async fn check_updates(include_prereleases: bool) -> Result<UpdateCheckResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = UpdaterConfig::from_env(include_prereleases);
+        check_for_updates(&cfg).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn apply_update(check: UpdateCheckResult) -> Result<UpdateApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        run_apply_update(&check, true).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_release_page(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/") {
+        return Err("許可されていない URL です".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    let spawn = std::process::Command::new("xdg-open").arg(&url).spawn();
+    #[cfg(target_os = "windows")]
+    let spawn = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let spawn = std::process::Command::new("open").arg(&url).spawn();
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let spawn: std::io::Result<std::process::Child> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported OS",
+    ));
+    spawn.map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 fn main() {
     // On Wayland sessions, GTK3's `im-fcitx5.so` module misreports the WebKitGTK preedit caret
     // offset (anchoring it before the preedit text), whereas GTK3's native `wayland` IM module
@@ -304,6 +356,10 @@ fn main() {
             save_english_words,
             reset_learning,
             restart_daemon,
+            check_updates,
+            apply_update,
+            open_release_page,
+            exit_app,
             keymap_conflicts,
             default_keymap,
         ])

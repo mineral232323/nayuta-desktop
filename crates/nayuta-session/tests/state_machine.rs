@@ -9,12 +9,16 @@ use nayuta_session::{AutoEnglishMode, RomajiState, Session, SessionState};
 
 /// (context, reading, candidates, chosen) recorded by every `learn` call.
 type Learned = (String, String, Vec<String>, usize);
+/// (character length, candidate surfaces, ambiguous, ambiguity_score) for a scripted segment.
+type ScoredSegmentSpec = (usize, Vec<String>, bool, f32);
 
 /// Converter whose segmentations and candidates are scripted per reading.
 #[derive(Debug, Default)]
 struct MockConverter {
     /// reading → (segment character lengths, candidates, ambiguous)
     segmentations: HashMap<String, Vec<(usize, Vec<String>, bool)>>,
+    /// reading → (segment character lengths, candidates, ambiguous, ambiguity_score)
+    scored_segmentations: HashMap<String, Vec<ScoredSegmentSpec>>,
     /// reading → candidate surfaces
     candidates: HashMap<String, Vec<String>>,
     /// reading → whole-sentence candidates
@@ -27,6 +31,12 @@ impl MockConverter {
     fn with_segments(reading: &str, spec: Vec<(usize, Vec<String>, bool)>) -> Self {
         let mut mock = MockConverter::default();
         mock.segmentations.insert(reading.to_string(), spec);
+        mock
+    }
+
+    fn with_scored_segments(reading: &str, spec: Vec<ScoredSegmentSpec>) -> Self {
+        let mut mock = MockConverter::default();
+        mock.scored_segmentations.insert(reading.to_string(), spec);
         mock
     }
 
@@ -52,13 +62,29 @@ impl Converter for MockConverter {
 
     fn segments(&self, reading: &str, _context: &str) -> Vec<EngineSegment> {
         let chars: Vec<char> = reading.chars().collect();
+        if let Some(spec) = self.scored_segmentations.get(reading) {
+            let mut start = 0;
+            let mut out = Vec::new();
+            for (len, candidates, ambiguous, score) in spec {
+                let end = (start + len).min(chars.len());
+                out.push(EngineSegment {
+                    start,
+                    end,
+                    candidates: candidates.clone(),
+                    ambiguous: *ambiguous,
+                    ambiguity_score: *score,
+                });
+                start = end;
+            }
+            return out;
+        }
         let Some(spec) = self.segmentations.get(reading) else {
             return vec![EngineSegment {
                 start: 0,
                 end: chars.len(),
                 candidates: self.candidates_for(reading),
                 ambiguous: false,
-                ambiguity_score: 0.0,
+                ambiguity_score: f32::NEG_INFINITY,
             }];
         };
         let mut start = 0;
@@ -70,7 +96,7 @@ impl Converter for MockConverter {
                 end,
                 candidates: candidates.clone(),
                 ambiguous: *ambiguous,
-                ambiguity_score: 0.0,
+                ambiguity_score: if *ambiguous { 1.0 } else { f32::NEG_INFINITY },
             });
             start = end;
         }
@@ -340,6 +366,7 @@ fn tab_jumps_between_ambiguous_segments() {
         ],
     );
     let mut session = session();
+    session.set_ambiguous_focus(false);
     type_text(&mut session, "kyouhai", &converter, READY);
     send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
     assert_eq!(session.focused_segment(), 0);
@@ -1164,4 +1191,148 @@ fn toggling_from_idle_reports_the_new_mode_without_committing() {
 
     let again = session.toggle_input_mode();
     assert_eq!(again.mode, Some(InputMode::Hiragana));
+}
+
+#[test]
+fn space_focuses_the_first_ambiguous_segment_by_default() {
+    let converter = MockConverter::with_segments(
+        "きょうはい",
+        vec![
+            (2, vec!["今日".to_string()], false),
+            (2, vec!["歯".to_string(), "葉".to_string()], true),
+            (1, vec!["い".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    assert!(session.ambiguous_focus());
+
+    // Composing -> Space focuses segment 1 (ambiguous) and opens its candidates.
+    type_text(&mut session, "kyouhai", &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 1);
+    assert_eq!(update.preedit[1].style, PreeditStyle::Selected);
+    let cands = update.candidates.expect("candidates");
+    assert_eq!(
+        cands.items.iter().map(|i| i.surface.as_str()).collect::<Vec<_>>(),
+        vec!["歯", "葉"]
+    );
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
+
+    // LiveConverted -> Space / Down also focuses segment 1.
+    type_text(&mut session, "kyouhai", &converter, READY);
+    session.trigger_live_convert(None, &converter, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Down), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 1);
+    assert_eq!(update.preedit[1].style, PreeditStyle::Selected);
+
+    // When no segment crosses the ambiguous flag, focus goes to the highest ambiguity_score.
+    let scored = MockConverter::with_scored_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string()], false, 0.05),
+            (1, vec!["は".to_string(), "歯".to_string()], false, 0.22),
+        ],
+    );
+    let mut session = self::session();
+    type_text(&mut session, "kyouha", &scored, READY);
+    let update = send(&mut session, KeyEvent::plain(KeyCode::Space), &scored, READY);
+    assert_eq!(session.focused_segment(), 1);
+    assert_eq!(update.preedit[1].style, PreeditStyle::Selected);
+}
+
+#[test]
+fn digit_selection_advances_across_ambiguous_segments_and_commits() {
+    let converter = MockConverter::with_segments(
+        "きょうはのひ",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (1, vec!["歯".to_string(), "葉".to_string()], true),
+            (1, vec!["の".to_string()], false),
+            (1, vec!["日".to_string(), "火".to_string()], true),
+        ],
+    );
+    let mut session = session();
+    type_text(&mut session, "kyouhanohi", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.focused_segment(), 1);
+
+    // Selecting candidate 2 on segment 1 skips non-ambiguous segment 2 and moves to 3.
+    let mid = send(&mut session, KeyEvent::ch('2'), &converter, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(session.focused_segment(), 3);
+    assert_eq!(mid.preedit[3].style, PreeditStyle::Selected);
+
+    // Selecting candidate 1 on the last ambiguous segment commits the sentence.
+    let done = send(&mut session, KeyEvent::ch('1'), &converter, READY);
+    assert_eq!(done.commit_text.as_deref(), Some("今日葉の日"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(converter.learned().len(), 4);
+}
+
+#[test]
+fn live_ambiguous_candidates_shows_candidates_only_when_ambiguous() {
+    let confident = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (1, vec!["は".to_string()], false),
+        ],
+    );
+    let mut session = session();
+    session.set_live_ambiguous_candidates(true);
+    type_text(&mut session, "kyouha", &confident, READY);
+    let live = session.trigger_live_convert(Some(""), &confident, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+    assert!(live.candidates.is_none());
+    // Digits still commit normally when no live candidate window is shown.
+    let digit_commit = send(&mut session, KeyEvent::ch('2'), &confident, READY);
+    assert_eq!(digit_commit.commit_text.as_deref(), Some("今日は2"));
+
+    // Now with an ambiguous segment: live conversion opens candidates on the ambiguous segment.
+    let ambiguous = MockConverter::with_segments(
+        "きょうは",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (1, vec!["歯".to_string(), "葉".to_string()], true),
+        ],
+    );
+    type_text(&mut session, "kyouha", &ambiguous, READY);
+    let live = session.trigger_live_convert(Some(""), &ambiguous, READY);
+    assert_eq!(session.state(), SessionState::LiveConverted);
+    assert_eq!(session.focused_segment(), 1);
+    assert_eq!(live.preedit[0].style, PreeditStyle::Underline);
+    assert_eq!(live.preedit[1].style, PreeditStyle::Selected);
+    let cands = live.candidates.expect("live candidates for ambiguous segment");
+    assert_eq!(cands.cursor, 0);
+    assert_eq!(
+        cands.items.iter().map(|i| i.surface.as_str()).collect::<Vec<_>>(),
+        vec!["歯", "葉"]
+    );
+
+    // Continued typing returns to Composing and dismisses the live candidate window.
+    let typed = send(&mut session, KeyEvent::ch('k'), &ambiguous, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert!(typed.candidates.is_none());
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &ambiguous, READY);
+
+    // Down / Space immediately cycles to the next candidate since the list is already open.
+    type_text(&mut session, "kyouha", &ambiguous, READY);
+    session.trigger_live_convert(Some(""), &ambiguous, READY);
+    let cycled = send(&mut session, KeyEvent::plain(KeyCode::Down), &ambiguous, READY);
+    assert_eq!(session.state(), SessionState::SegmentConverting);
+    assert_eq!(cycled.candidates.as_ref().unwrap().cursor, 1);
+    assert_eq!(span_texts(&cycled), vec!["今日", "葉"]);
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &ambiguous, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Escape), &ambiguous, READY);
+
+    // Clicking or pressing digit 2 selects the candidate directly on the ambiguous segment.
+    type_text(&mut session, "kyouha", &ambiguous, READY);
+    session.trigger_live_convert(Some(""), &ambiguous, READY);
+    let picked = session.select_candidate(1, Some(""), &ambiguous);
+    assert_eq!(picked.commit_text.as_deref(), Some("今日葉"));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(ambiguous.learned().len(), 2);
 }

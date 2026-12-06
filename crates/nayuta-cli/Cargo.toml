@@ -13,8 +13,10 @@ path = "src/main.rs"
 nayuta-engine = { path = "../nayuta-engine" }
 nayuta-client = { path = "../nayuta-client" }
 nayuta-proto = { path = "../nayuta-proto" }
+nayuta-updater = { path = "../nayuta-updater" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -13,11 +13,18 @@
       auto_english: "auto",
       auto_return_to_japanese: true,
       online_learning: true,
+      ambiguous_focus: true,
+      live_ambiguous_candidates: false,
+      auto_update_check: true,
+      include_prereleases: true,
       intra_threads: 2,
       keymap: { bindings: [] },
       exclusions: { apps: [] },
     },
     initial_intra_threads: 2,
+    current_version: "-",
+    latest_check: null,
+    update_busy: false,
     user_dict: [],
     english_words: "",
   };
@@ -82,6 +89,7 @@
       $("learning-count").textContent = String(s.online_updates);
     }
 
+    $("st-version").textContent = state.current_version ? `v${state.current_version}` : "-";
     $("st-endpoint").textContent = state.endpoint || "-";
     $("st-config-path").textContent = state.config_path || "-";
   }
@@ -404,6 +412,13 @@
     $("opt-live-ms-range").value = Math.min(2000, Math.max(100, c.live_conversion_ms));
     $("row-live-ms").classList.toggle("is-disabled", !c.live_conversion);
 
+    $("opt-ambiguous-focus").checked = c.ambiguous_focus !== false;
+    $("opt-live-ambiguous-candidates").checked = !!c.live_ambiguous_candidates;
+    $("row-live-ambiguous-candidates").classList.toggle("is-disabled", !c.live_conversion);
+
+    $("opt-auto-update-check").checked = c.auto_update_check !== false;
+    $("opt-include-prereleases").checked = c.include_prereleases !== false;
+
     $("opt-online-learning").checked = !!c.online_learning;
     $("opt-intra-threads").value = c.intra_threads;
     $("btn-restart-for-threads").hidden =
@@ -564,6 +579,9 @@
       if (!silent && !data.daemon_connected) {
         showToast("デーモン未接続のため config.toml を直接編集します", true);
       }
+      if (silent && state.config.auto_update_check !== false && !state.latest_check) {
+        runUpdateCheck({ silent: true });
+      }
     } catch (err) {
       showToast(`読み込みエラー: ${err}`, true);
     }
@@ -651,6 +669,172 @@
   $("opt-online-learning").addEventListener("change", (e) => {
     state.config.online_learning = e.target.checked;
     scheduleSave(true);
+  });
+
+  $("opt-ambiguous-focus").addEventListener("change", (e) => {
+    state.config.ambiguous_focus = e.target.checked;
+    scheduleSave(true);
+  });
+
+  $("opt-live-ambiguous-candidates").addEventListener("change", (e) => {
+    state.config.live_ambiguous_candidates = e.target.checked;
+    scheduleSave(true);
+  });
+
+  $("opt-auto-update-check").addEventListener("change", (e) => {
+    state.config.auto_update_check = e.target.checked;
+    scheduleSave(true);
+  });
+
+  $("opt-include-prereleases").addEventListener("change", (e) => {
+    state.config.include_prereleases = e.target.checked;
+    scheduleSave(true);
+  });
+
+  function installKindLabel(kind) {
+    switch (kind && kind.kind) {
+      case "linux_user_tarball":
+        return `ユーザー導入 (${kind.prefix})`;
+      case "linux_deb":
+        return ".deb パッケージ";
+      case "linux_system_tarball":
+        return `システム導入 (${kind.prefix})`;
+      case "windows_inno_setup":
+        return "Windows インストーラ";
+      case "windows_portable":
+        return "Windows ポータブル";
+      case "development":
+        return "開発ビルド";
+      default:
+        return "未判定";
+    }
+  }
+
+  function renderUpdateState() {
+    const check = state.latest_check;
+    const banner = $("update-banner");
+    const statusEl = $("update-status-text");
+    const checkBtn = $("btn-check-updates");
+    const nowBtn = $("btn-update-now");
+    const openBtn = $("btn-update-open");
+
+    checkBtn.disabled = state.update_busy;
+    nowBtn.disabled = state.update_busy || !check || !check.recommended_asset;
+
+    if (!check) {
+      banner.hidden = true;
+      return;
+    }
+
+    if (check.update_available && check.latest) {
+      if (!state.update_busy) {
+        statusEl.textContent = `新しいバージョン ${check.latest.tag_name} があります（現在 v${check.current_version} / ${installKindLabel(check.install_kind)}）`;
+      }
+      $("update-banner-title").textContent = `新しいバージョン ${check.latest.tag_name} が利用可能です`;
+      if (!state.update_busy && $("update-command-box").hidden) {
+        $("update-banner-sub").textContent = `現在: v${check.current_version} ・ 導入形式: ${installKindLabel(check.install_kind)}`;
+      }
+      const notes = (check.latest.body || "").trim();
+      $("update-banner-notes").textContent = notes;
+      $("update-banner-notes").hidden = notes.length === 0;
+      openBtn.hidden = !check.latest.html_url;
+      nowBtn.hidden = !check.recommended_asset;
+      banner.hidden = false;
+    } else if (check.latest) {
+      if (!state.update_busy) {
+        statusEl.textContent = `最新です（現在 v${check.current_version} / 最新 ${check.latest.tag_name} / ${installKindLabel(check.install_kind)}）`;
+      }
+      banner.hidden = true;
+    } else {
+      if (!state.update_busy) {
+        statusEl.textContent = `リリースが見つかりませんでした（現在 v${check.current_version}）`;
+      }
+      banner.hidden = true;
+    }
+  }
+
+  async function runUpdateCheck({ silent = false } = {}) {
+    if (!invoke || state.update_busy) return;
+    state.update_busy = true;
+    $("update-status-text").textContent = "アップデートを確認中...";
+    $("update-command-box").hidden = true;
+    renderUpdateState();
+    try {
+      const res = await invoke("check_updates", {
+        includePrereleases: state.config.include_prereleases !== false,
+      });
+      state.latest_check = res;
+      renderUpdateState();
+      if (!silent) {
+        if (res.update_available && res.latest) {
+          showToast(`新しいバージョン ${res.latest.tag_name} が見つかりました`);
+        } else {
+          showToast("現在のバージョンは最新です");
+        }
+      }
+    } catch (err) {
+      $("update-status-text").textContent = `確認に失敗しました: ${err}`;
+      if (!silent) {
+        showToast(`更新確認エラー: ${err}`, true);
+      }
+    } finally {
+      state.update_busy = false;
+      renderUpdateState();
+    }
+  }
+
+  async function runApplyUpdate() {
+    if (!invoke || state.update_busy || !state.latest_check) return;
+    state.update_busy = true;
+    $("btn-update-now").textContent = "ダウンロード・適用中...";
+    $("update-command-box").hidden = true;
+    renderUpdateState();
+    try {
+      const outcome = await invoke("apply_update", { check: state.latest_check });
+      $("update-banner-sub").textContent = outcome.message;
+      if (outcome.command_hint && outcome.status === "manual_command_required") {
+        $("update-command-text").textContent = outcome.command_hint;
+        $("update-command-box").hidden = false;
+      }
+      showToast(outcome.message);
+      if (outcome.status === "installer_launched") {
+        setTimeout(() => invoke("exit_app"), 800);
+      } else if (outcome.status === "updated_restart_required") {
+        $("btn-update-now").hidden = true;
+        await loadState(true);
+      }
+    } catch (err) {
+      showToast(`更新エラー: ${err}`, true);
+    } finally {
+      state.update_busy = false;
+      $("btn-update-now").textContent = "今すぐ更新";
+      renderUpdateState();
+    }
+  }
+
+  $("btn-check-updates").addEventListener("click", () => runUpdateCheck({ silent: false }));
+  $("btn-update-now").addEventListener("click", runApplyUpdate);
+  $("btn-update-dismiss").addEventListener("click", () => {
+    $("update-banner").hidden = true;
+  });
+  $("btn-update-open").addEventListener("click", async () => {
+    const url = state.latest_check?.latest?.html_url;
+    if (!url) return;
+    try {
+      await invoke("open_release_page", { url });
+    } catch (err) {
+      showToast(`ブラウザを開けません: ${err}`, true);
+    }
+  });
+  $("btn-update-copy-cmd").addEventListener("click", async () => {
+    const text = $("update-command-text").textContent;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("コマンドをコピーしました");
+    } catch {
+      showToast("コピーに失敗しました", true);
+    }
   });
 
   $("opt-intra-threads").addEventListener("change", (e) => {

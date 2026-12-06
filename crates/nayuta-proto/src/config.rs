@@ -79,6 +79,14 @@ pub struct NayutaConfig {
     pub auto_return_to_japanese: bool,
     /// Learn from candidate selections on commit.
     pub online_learning: bool,
+    /// Automatically focus the first ambiguous segment when entering conversion.
+    pub ambiguous_focus: bool,
+    /// Automatically show candidates for the first ambiguous segment after live conversion.
+    pub live_ambiguous_candidates: bool,
+    /// Check GitHub Releases for newer versions when opening the settings app.
+    pub auto_update_check: bool,
+    /// Include GitHub pre-releases (e.g. `v0.1.x-pre`) when checking for updates.
+    pub include_prereleases: bool,
     /// ONNX Runtime intra-op thread count per model session (applied on daemon restart).
     pub intra_threads: usize,
     /// Mode-switch keys (半角/全角, 英数, かな, …).
@@ -103,6 +111,10 @@ impl Default for NayutaConfig {
             auto_english: AutoEnglishConfig::Auto,
             auto_return_to_japanese: true,
             online_learning: true,
+            ambiguous_focus: true,
+            live_ambiguous_candidates: false,
+            auto_update_check: true,
+            include_prereleases: true,
             intra_threads: DEFAULT_INTRA_THREADS,
             keymap: Keymap::default(),
             exclusions: AppExclusions::default(),
@@ -343,5 +355,35 @@ ctrl = true
             ),
             Some(Action::ToHiragana)
         );
+    }
+
+    #[test]
+    fn ambiguous_candidate_settings_default_and_round_trip() {
+        let defaults = NayutaConfig::default();
+        assert!(defaults.ambiguous_focus);
+        assert!(!defaults.live_ambiguous_candidates);
+        assert!(defaults.auto_update_check);
+        assert!(defaults.include_prereleases);
+
+        // Existing config.toml without these keys keeps the defaults.
+        let legacy: NayutaConfig = toml::from_str("live_conversion = true\n").expect("parse");
+        assert!(legacy.ambiguous_focus);
+        assert!(!legacy.live_ambiguous_candidates);
+        assert!(legacy.auto_update_check);
+        assert!(legacy.include_prereleases);
+
+        let custom = NayutaConfig {
+            ambiguous_focus: false,
+            live_ambiguous_candidates: true,
+            auto_update_check: false,
+            include_prereleases: false,
+            ..NayutaConfig::default()
+        };
+        let toml_text = toml::to_string_pretty(&custom).expect("toml pretty");
+        let reparsed: NayutaConfig = toml::from_str(&toml_text).expect("toml parse");
+        assert!(!reparsed.ambiguous_focus);
+        assert!(reparsed.live_ambiguous_candidates);
+        assert!(!reparsed.auto_update_check);
+        assert!(!reparsed.include_prereleases);
     }
 }

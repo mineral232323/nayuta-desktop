@@ -333,20 +333,21 @@ apps = ["notepad.exe", "*steam*", 'C:\\Games\\game.exe']
    - `Space` / `Henkan`: `romaji.flush()` し、変換を実行して `Converting`（文節変換モード）または `WholeConverting` へ遷移。
    - `TriggerLiveConvert`（タイマー満了）: エンジン準備完了かつ変換可能読みなら変換を実行し **`LiveConverted`** 状態へ遷移（ライブ変換結果が読みと同一なら `Composing` のまま維持）。
 3. **`LiveConverted`（ライブ変換済み）**:
-   - 変換結果を `PreeditSpan`（文節ごと。`ambiguous == true` の文節は `PreeditStyle::Ambiguous`、それ以外は `Underline`）で表示し、候補ウィンドウは出さない（または設定により表示）。
+   - 変換結果を `PreeditSpan`（文節ごと。`ambiguous == true` の文節は `PreeditStyle::Ambiguous`、それ以外は `Underline`）で表示し、通常は候補ウィンドウを出さない。`live_ambiguous_candidates` が有効で曖昧な文節がある場合は、最初の曖昧文節を `PreeditStyle::Selected` としてその候補ウィンドウを自動で開く。
    - **続けて文字キーを打った場合**: 確定せずに `Composing` へ戻し、入力文字を `reading` へ追加して再変換タイマーをセットする（Android / `nayuta-linux` と同じ直感的なライブ変換体験）。
    - `Enter`: 現在の変換結果を確定し、`learn()` を呼んで `Idle` へ。
-   - `Space` / `Down` / `Tab`: **`SegmentConverting`**（文節ごとの候補選択モード）へ移行。
-     - `Tab` の場合、曖昧語（`ambiguous == true`）があれば最初の曖昧語へフォーカス移動する。
+   - `Space` / `Down` / `Tab`: **`SegmentConverting`**（文節ごとの候補選択モード）へ移行（候補ウィンドウが既に開いている場合は `Space` / `Down` で次候補へ進み、`1`..`9`・クリック・`Right`/`Left`・`Tab` もそのまま文節操作として機能する）。
+     - `ambiguous_focus` が有効（既定）の場合、`Space` / `Down` でも最初の曖昧語（曖昧語が無ければ曖昧さスコア最大の文節）へフォーカスする。`Tab` は常に最初の曖昧語へフォーカス移動する。
    - `Escape` / `Backspace`: 変換解除して `Composing`（読み）へ戻る。
 4. **`SegmentConverting`（文節ごとの変換・候補選択モード）**:
    - `segments: Vec<Segment>` と `focused_segment: usize`、`selected_candidate: Vec<usize>` を保持する。
+   - `ambiguous_focus` が有効（既定）のとき、変換開始時の初期フォーカスは最初の曖昧語（無ければ曖昧さスコア最大の文節）になる。
    - `preedit` は各文節を出力し、`focused_segment` を `PreeditStyle::Selected`、他の曖昧文節を `PreeditStyle::Ambiguous`、その他を `PreeditStyle::Underline` とする。
    - 候補ウィンドウには `segments[focused_segment].candidates` を表示（`page_size = 9`）。
    - キー操作:
      - `Space` / `Down` / `PageDown`: フォーカス文節の次候補へ（循環）
      - `Up` / `PageUp`: 前候補へ（循環）
-     - `1`..`9`: 該当候補を選択（単一文節なら即確定、複数文節なら選択を反映し次文節または次の曖昧語へ）
+     - `1`..`9`: 該当候補を選択（単一文節なら即確定、複数文節なら `ambiguous_focus` 有効時は次の曖昧語へ進み、無ければ確定；無効時は次文節へ進み末尾で確定）
      - `Right` / `Left`（修飾なし）: フォーカス文節を右/左へ移動
      - `Shift + Right` / `Shift + Left`: フォーカス文節の区切りを 1 文字伸ばす / 縮める（`candidates_for` で候補引き直し）
      - `Tab` / `Shift+Tab`: 次の/前の曖昧語（`ambiguous == true`）へジャンプ（無ければ次/前の文節）
