@@ -307,12 +307,18 @@ jobs:
       - name: Check the tarball
         run: |
           set -euo pipefail
-          # build-bundle.sh writes the archive that the curl one-liner downloads.
+          # build-bundle.sh writes the archive that the curl one-liner downloads. List it once:
+          # `tar | grep -q` makes grep exit early, which breaks the pipe and trips `set -o pipefail`.
           ls -lh dist/*.tar.gz dist/*.deb
-          tar -tzf dist/nayuta-linux-x64.tar.gz | grep -qx "nayuta-linux-x64/install.sh"
-          tar -tzf dist/nayuta-linux-x64.tar.gz | grep -qx "nayuta-linux-x64/bin/nayuta-daemon"
-          # The archive must contain the whole bundle, not a partial tree.
-          tar -tzf dist/nayuta-linux-x64.tar.gz | grep -q "nayuta-linux-x64/share/nayuta/assets/dict/lexicon.ndict"
+          tar -tzf dist/nayuta-linux-x64.tar.gz >"$RUNNER_TEMP/tarball.txt"
+          for path in \
+            nayuta-linux-x64/install.sh \
+            nayuta-linux-x64/uninstall.sh \
+            nayuta-linux-x64/bin/nayuta-daemon \
+            nayuta-linux-x64/lib/fcitx5/nayuta.so \
+            nayuta-linux-x64/share/nayuta/assets/dict/lexicon.ndict; do
+            grep -qx "$path" "$RUNNER_TEMP/tarball.txt" || { echo "the tarball lacks $path" >&2; exit 1; }
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
