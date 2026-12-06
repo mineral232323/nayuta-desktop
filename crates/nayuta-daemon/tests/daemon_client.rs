@@ -110,7 +110,7 @@ fn daemon_binds_immediately_and_reports_loading_then_ready() {
 
 #[test]
 fn real_conversion_live_converts_and_commits_over_the_socket() {
-    let Some(_assets) = assets_dir() else {
+    let Some(assets) = assets_dir() else {
         eprintln!("skipping: assets not available");
         return;
     };
@@ -156,7 +156,17 @@ fn real_conversion_live_converts_and_commits_over_the_socket() {
     assert!(update.preedit.is_empty());
 
     let status = client.status().unwrap();
-    assert!(status.online_updates > 0, "commit must feed the online learner");
+    let supports_online = nayuta_engine::CharVocab::open(assets.join("model/vocab.txt"))
+        .ok()
+        .and_then(|v| {
+            nayuta_engine::BertScorer::load(assets.join("model/scorer.onnx"), v, Some(1)).ok()
+        })
+        .is_some_and(|s| s.supports_online_learning());
+    if supports_online {
+        assert!(status.online_updates > 0, "commit must feed the online learner");
+    } else {
+        assert_eq!(status.online_updates, 0);
+    }
 
     client.destroy_session(session).unwrap();
     handle.shutdown();

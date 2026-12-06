@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use ort::session::builder::GraphOptimizationLevel;
-use ort::session::{OutputSelector, RunOptions, Session};
+use ort::session::{OutputSelector, RunOptions, Session, SessionInputValue};
 use ort::value::Tensor;
 
 use crate::bert::{environment, ort_error, DEFAULT_INTRA_THREADS};
@@ -52,6 +52,9 @@ pub struct BertScorer {
     session: Mutex<Session>,
     vocab: CharVocab,
     hidden: usize,
+    has_w: bool,
+    has_extra: bool,
+    has_phi: bool,
     model: PathBuf,
 }
 
@@ -60,6 +63,7 @@ impl fmt::Debug for BertScorer {
         f.debug_struct("BertScorer")
             .field("model", &self.model)
             .field("hidden", &self.hidden)
+            .field("supports_online_learning", &self.supports_online_learning())
             .finish()
     }
 }
@@ -92,10 +96,11 @@ impl BertScorer {
             .commit_from_file(&model)
             .map_err(|e| ort_error("failed to open scorer.onnx", e))?;
 
-        let hidden = session
-            .inputs()
-            .iter()
-            .find(|input| input.name() == "w")
+        let w_input = session.inputs().iter().find(|input| input.name() == "w");
+        let has_w = w_input.is_some();
+        let has_extra = session.outputs().iter().any(|output| output.name() == "extra");
+        let has_phi = session.outputs().iter().any(|output| output.name() == "phi");
+        let hidden = w_input
             .and_then(|input| match input.dtype() {
                 ort::value::ValueType::Tensor { shape, .. } => shape.get(1).copied(),
                 _ => None,
@@ -108,8 +113,16 @@ impl BertScorer {
             session: Mutex::new(session),
             vocab,
             hidden,
+            has_w,
+            has_extra,
+            has_phi,
             model,
         })
+    }
+
+    /// Whether this `scorer.onnx` exposes the online-learning `w`/`extra`/`phi` tensors.
+    pub fn supports_online_learning(&self) -> bool {
+        self.has_w && self.has_extra && self.has_phi
     }
 
     /// Dimension of the online-learning weight vector.
@@ -147,52 +160,29 @@ impl BertScorer {
         if spans.is_empty() {
             return Ok(Vec::new());
         }
-        let EncodedInputs {
-            input_ids,
-            attention_mask,
-            starts,
-            ends,
-            cand_ids,
-            cand_mask,
-            w: weights,
-            seq_len,
-            span_count,
-            span_in_window,
-        } = encode_inputs(&self.vocab, self.hidden, context, reading, spans, k, w);
+        let enc = encode_inputs(&self.vocab, self.hidden, context, reading, spans, k, w);
+        let span_in_window = enc.span_in_window.clone();
+        let inputs = build_session_inputs(enc, self.hidden, k, self.has_w)?;
+        let mut selector = OutputSelector::no_default().with("logits");
+        if self.has_extra {
+            selector = selector.with("extra");
+        }
         let run_options = RunOptions::new()
             .map_err(|e| ort_error("RunOptions::new", e))?
-            .with_outputs(
-                OutputSelector::no_default()
-                    .with("logits")
-                    .with("extra"),
-            );
+            .with_outputs(selector);
 
         let (logits, extra) = {
             let mut session = self.lock();
             let outputs = session
-                .run_with_options(
-                    ort::inputs![
-                        "input_ids" => tensor_i64(vec![1, seq_len as i64], input_ids)?,
-                        "attention_mask" => tensor_i64(vec![1, seq_len as i64], attention_mask)?,
-                        "starts" => tensor_i64(vec![1, span_count as i64], starts)?,
-                        "ends" => tensor_i64(vec![1, span_count as i64], ends)?,
-                        "cand_ids" => tensor_i64(
-                            vec![1, span_count as i64, k as i64, MAX_SURF as i64],
-                            cand_ids,
-                        )?,
-                        "cand_mask" => tensor_i64(
-                            vec![1, span_count as i64, k as i64, MAX_SURF as i64],
-                            cand_mask,
-                        )?,
-                        "w" => tensor_f32(vec![1, self.hidden as i64], weights)?,
-                    ],
-                    &run_options,
-                )
+                .run_with_options(inputs, &run_options)
                 .map_err(|e| ort_error("scorer inference failed", e))?;
-            (
-                extract_f32(&outputs, "logits")?,
-                extract_f32(&outputs, "extra")?,
-            )
+            let logits = extract_f32(&outputs, "logits")?;
+            let extra = if self.has_extra {
+                extract_f32(&outputs, "extra")?
+            } else {
+                Vec::new()
+            };
+            (logits, extra)
         };
 
         let mut out = vec![vec![-1e4_f32; k]; spans.len()];
@@ -222,27 +212,20 @@ impl BertScorer {
         k: usize,
         w: &[f32],
     ) -> Result<Option<PhiResult>> {
+        if !self.supports_online_learning() {
+            return Ok(None);
+        }
         let n = span.surfaces.len();
         if n == 0 {
             return Ok(None);
         }
         let spans = std::slice::from_ref(span);
-        let EncodedInputs {
-            input_ids,
-            attention_mask,
-            starts,
-            ends,
-            cand_ids,
-            cand_mask,
-            w: weights,
-            seq_len,
-            span_count,
-            span_in_window,
-        } = encode_inputs(&self.vocab, self.hidden, context, reading, spans, k, w);
-        if !span_in_window.first().copied().unwrap_or(false) {
+        let enc = encode_inputs(&self.vocab, self.hidden, context, reading, spans, k, w);
+        if !enc.span_in_window.first().copied().unwrap_or(false) {
             // The span lies outside the (truncated) reading window: nothing to learn from.
             return Ok(None);
         }
+        let inputs = build_session_inputs(enc, self.hidden, k, true)?;
         let run_options = RunOptions::new()
             .map_err(|e| ort_error("RunOptions::new", e))?
             .with_outputs(
@@ -255,24 +238,7 @@ impl BertScorer {
         let (logits, extra, phi) = {
             let mut session = self.lock();
             let outputs = session
-                .run_with_options(
-                    ort::inputs![
-                        "input_ids" => tensor_i64(vec![1, seq_len as i64], input_ids)?,
-                        "attention_mask" => tensor_i64(vec![1, seq_len as i64], attention_mask)?,
-                        "starts" => tensor_i64(vec![1, span_count as i64], starts)?,
-                        "ends" => tensor_i64(vec![1, span_count as i64], ends)?,
-                        "cand_ids" => tensor_i64(
-                            vec![1, span_count as i64, k as i64, MAX_SURF as i64],
-                            cand_ids,
-                        )?,
-                        "cand_mask" => tensor_i64(
-                            vec![1, span_count as i64, k as i64, MAX_SURF as i64],
-                            cand_mask,
-                        )?,
-                        "w" => tensor_f32(vec![1, self.hidden as i64], weights)?,
-                    ],
-                    &run_options,
-                )
+                .run_with_options(inputs, &run_options)
                 .map_err(|e| ort_error("scorer phi inference failed", e))?;
             (
                 extract_f32(&outputs, "logits")?,
@@ -386,6 +352,55 @@ fn encode_inputs(
         span_count,
         span_in_window,
     }
+}
+
+fn build_session_inputs(
+    enc: EncodedInputs,
+    hidden: usize,
+    k: usize,
+    include_w: bool,
+) -> Result<Vec<(&'static str, SessionInputValue<'static>)>> {
+    let mut inputs: Vec<(&'static str, SessionInputValue<'static>)> = vec![
+        (
+            "input_ids",
+            tensor_i64(vec![1, enc.seq_len as i64], enc.input_ids)?.into(),
+        ),
+        (
+            "attention_mask",
+            tensor_i64(vec![1, enc.seq_len as i64], enc.attention_mask)?.into(),
+        ),
+        (
+            "starts",
+            tensor_i64(vec![1, enc.span_count as i64], enc.starts)?.into(),
+        ),
+        (
+            "ends",
+            tensor_i64(vec![1, enc.span_count as i64], enc.ends)?.into(),
+        ),
+        (
+            "cand_ids",
+            tensor_i64(
+                vec![1, enc.span_count as i64, k as i64, MAX_SURF as i64],
+                enc.cand_ids,
+            )?
+            .into(),
+        ),
+        (
+            "cand_mask",
+            tensor_i64(
+                vec![1, enc.span_count as i64, k as i64, MAX_SURF as i64],
+                enc.cand_mask,
+            )?
+            .into(),
+        ),
+    ];
+    if include_w {
+        inputs.push((
+            "w",
+            tensor_f32(vec![1, hidden as i64], enc.w)?.into(),
+        ));
+    }
+    Ok(inputs)
 }
 
 fn tensor_i64(shape: Vec<i64>, data: Vec<i64>) -> Result<Tensor<i64>> {

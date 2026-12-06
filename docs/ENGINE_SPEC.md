@@ -94,6 +94,13 @@ Little-endian CSR 形式。
   - NFKC 結果が **ちょうど 1 `char`** ならその文字列、そうでなければ元の `ch` の文字列をキーとして `map` を引き、無ければ `unk`。
   - これにより入力文字数とトークン ID 数が必ず **1:1 対応** する。
 
+### 2.5 `model/unigram_vocab.tsv` (`UnigramVocab`, `vocab_type = "subword"` 時)
+- UTF-8 TSV（`<piece>\t<score>`、空行を除く行番号 `0..N-1` がトークン ID）。
+- SentencePiece Unigram 互換の Viterbi 分割をコードポイント単位で行う:
+  - 半角スペース `' '` は `▁` (`U+2581`) に置換する（Metaspace 前処理）。
+  - 未知コードポイントには `min_score - 10.0` を与え、UTF-8 バイト列 `<0xXX>` トークンへ展開する（`byte_fallback`）。
+- 特殊トークン ID（`<s>`, `</s>`, `<pad>`, `<mask>`, `<unk>`）は TSV から解決し、`SurfaceRefiner` ロード時は ONNX メタデータ（`cls_id`, `sep_id`, `pad_id`, `mask_id`, `unk_id`）が存在すればそちらで上書きする。
+
 ---
 
 ## 3. Lattice & Beam Search (`Lattice.kt` & `LatticeConverter.kt`)
@@ -118,8 +125,9 @@ Little-endian CSR 形式。
 2. ユーザー辞書 `user_entries(&reading[i..j])` の各表記 `u`:
    - すでに `(i, j)` に同じ表記の `Arc` があれば、その `cost` を `user_cost` (`0`) に差し替える。
    - 無ければ `Arc { start: i, end: j, surface: u, cost: user_cost, extra: 0 }` を追加。
-3. 未知語 1 文字弧: `(i, i+1)` に `reading[i..i+1]` と同じ表記の `Arc` が無ければ `Arc { start: i, end: i+1, surface: ch, cost: unknown_cost, extra: 0 }` を追加。
-4. **英語弧はラティスに入れない**（読み全体一致のときだけ候補欄に追加する）。
+3. 複合数詞弧 (`numeral::parse_compound`): `j - i >= 2` かつ `seen.len() < max_candidates` のとき、`Numeral.kt` と同一規則で複合数詞を算用数字へ変換した `Arc`（`DEFAULT_NUMERAL_COST = 1200`）を追加（単一の曖昧語 `に`, `せん`, `ご`, `じゅう` 等は除外）。
+4. 未知語 1 文字弧: `(i, i+1)` に `reading[i..i+1]` と同じ表記の `Arc` が無ければ `Arc { start: i, end: i+1, surface: ch, cost: unknown_cost, extra: 0 }` を追加。
+5. **英語弧はラティスに入れない**（読み全体一致のときだけ候補欄に追加する）。
 
 ### 3.2 `nbest` (Bigram 誘導ビーム探索)
 - `beams[0] = [Hyp { cost: 0, surface: "", arcs: [] }]`
@@ -163,6 +171,7 @@ for a in path:
 
 - 定数: `MAX_CTX = 64`, `MAX_READ = 48`, `MAX_SURF = 12`, `MAX_CANDIDATES = 8`。
 - `hidden` 次元は ONNX 入力 `"w"` の shape `[1, hidden]` から取得（取得不可時は `384`）。
+- オンライン学習対応判定: ONNX モデルが入力 `"w"` と出力 `"extra"`, `"phi"` をすべて持つ場合のみ有効。`logits` のみを出力するモデル（例: v6 再適応スコアラー）では `"w"` を渡さず `"logits"` のみを取得し、`phi_for_span()` は `Ok(None)` を返して安全に no-op となる。
 - 入力シーケンス:
   - `ctx` = `context` の末尾最大 `MAX_CTX` 文字
   - `read` = `reading` の先頭最大 `MAX_READ` 文字
@@ -184,12 +193,15 @@ for a in path:
 モデルが存在しない・設定で無効な場合は `None` とし、1段目のみで動作する。
 
 - ONNX custom metadata からパラメータを読み込む（無効/未設定時の既定値）:
+  - `vocab_type`: `"char"`（未設定時の既定、`CharVocab`）または `"subword"`（`UnigramVocab` + `model/unigram_vocab.tsv`）
   - `gamma_cand`: `1.0_f32`
   - `max_ctx`: `32_usize`
   - `k`: `8_usize`
   - `cand_len`: `12_usize`
-- エンコード (`encode_refiner_input`):
-  - `[CLS] + encode(context末尾 max_ctx 文字) + [SEP] + s_0 + ... + s_{W-1} + [SEP]`
+  - `cls_id` / `sep_id` / `pad_id` / `mask_id` / `unk_id`（`vocab_type = "subword"` 時の特殊トークン ID 上書き）
+- エンコード (`encode_refiner_input` / `encode_refiner_input_with_vocab`):
+  - `[CLS] + encode_ctx(context, max_ctx) + [SEP] + s_0 + ... + s_{W-1} + [SEP]`
+  - 文脈の切り詰めは `char` 語彙なら末尾 `max_ctx` 文字、`subword` 語彙なら末尾 `max(2 * max_ctx, max_ctx)` 文字を分割した上で末尾 `max_ctx` トークン。
   - 各文節 `w` が空表記なら `[UNK]` 1 トークンを挿入し、`1 <= starts[w] < ends[w] <= seq_len - 1` を保証。
   - `cand_ids`: `[1, W, K, cand_len]` を `vocab.pad` で初期化、`cand_mask`: `0` で初期化し有効文字に `1`。
 - 出力: `"err_logits"` → `err_probs[w] = sigmoid(err_logits[w])`, `"cand_logits"` → `[W][K]`。
@@ -229,7 +241,7 @@ for a in path:
    - 無い場合: `score(s) = -(cost / 100.0) + beta * logp(s)`（`logp` 無しは `-(cost / 100.0)` のみ）で `margin = chosen_score - best_alt_score` を計算し、`(margin < 2.5, -margin)`。
 
 ### `candidates_for(reading)`
-ユーザー辞書 → 英語候補 → 辞書候補（**必ず `cost` 昇順に安定ソート**） → `hira2kata(reading)` → `reading`（重複除去）。
+ユーザー辞書 → 英語候補 → 辞書候補（**必ず `cost` 昇順に安定ソート**） → `hira2kata(reading)` → `numeral::parse_compound(reading)` → `reading`（重複除去）。
 
 ---
 

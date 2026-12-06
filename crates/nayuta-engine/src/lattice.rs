@@ -216,6 +216,18 @@ pub fn build_lattice(
                 }
             }
             let span: String = read[i..j].iter().collect();
+            if j - i >= 2 && seen.len() < max_candidates {
+                if let Some(num_surf) = crate::numeral::parse_compound(&span) {
+                    if seen.insert(num_surf.clone()) {
+                        by_start[i].push(Arc::new(
+                            i,
+                            j,
+                            num_surf,
+                            crate::numeral::DEFAULT_NUMERAL_COST,
+                        ));
+                    }
+                }
+            }
             for u in user_entries(&span) {
                 let existing = by_start[i]
                     .iter()
@@ -1388,5 +1400,24 @@ mod tests {
     fn span_key_round_trip() {
         assert_eq!(span_key(7, 9), 7009);
         assert_eq!(span_bounds(7009), (7, 9));
+    }
+
+    #[test]
+    fn build_lattice_adds_compound_numeral_arc_when_missing() {
+        let l = build_lattice(
+            &chars("せんきゅうひゃくきゅうじゅういちねん"),
+            &FakeSource,
+            MAX_SPAN_LEN,
+            8,
+            2500,
+            &|_| Vec::new(),
+            USER_COST,
+        );
+        let num_arc = l
+            .arcs_at(0)
+            .iter()
+            .find(|a| a.end == 16 && a.surface == "1991")
+            .expect("1991 numeral arc should be added");
+        assert_eq!(num_arc.cost, crate::numeral::DEFAULT_NUMERAL_COST);
     }
 }

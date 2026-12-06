@@ -81,7 +81,7 @@ nayuta-desktop/
 ### アセット探索順 (`nayuta-engine`)
 必要なファイル:
 - 必須: `dict/lexicon.ndict`, `model/vocab.txt`
-- 推奨（無くてもフォールバック動作）: `dict/bigram.bin`, `dict/english.tsv`, `model/scorer.onnx`, `model/surface_refiner.onnx`
+- 推奨（無くてもフォールバック動作）: `dict/bigram.bin`, `dict/english.tsv`, `model/scorer.onnx`, `model/surface_refiner.onnx`（`vocab_type="subword"` 時は `model/unigram_vocab.tsv` と組）
 
 探索優先順:
 1. CLI 引数 / 設定で明示指定されたディレクトリ
