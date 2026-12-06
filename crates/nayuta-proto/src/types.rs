@@ -16,7 +16,11 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
 
 /// Modifier state that accompanied a key press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// `#[serde(default)]` is what lets `config.toml` write a chord as `{ ctrl = true }` instead of
+/// spelling out all four fields; the postcard wire format is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Modifiers {
     pub shift: bool,
     pub ctrl: bool,
@@ -33,6 +37,11 @@ impl Modifiers {
             alt: false,
             super_key: false,
         }
+    }
+
+    /// Whether no modifier at all is held (neither command nor `Shift`).
+    pub const fn is_none(&self) -> bool {
+        !self.shift && !self.ctrl && !self.alt && !self.super_key
     }
 
     /// Whether a command modifier (Ctrl/Alt/Super) is held; such keys are passed through to the
@@ -97,6 +106,36 @@ impl KeyEvent {
 /// Identifier of a daemon-side session.
 pub type SessionId = u64;
 
+/// Whether a session composes Japanese or leaves the keys to the application.
+///
+/// The frontend owns the authoritative flag (on Windows that is the TSF
+/// `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` compartment, which the OS also shows in its language
+/// indicator); the daemon only needs to know whether to consume keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMode {
+    /// Japanese input: keys become a preedit.
+    #[default]
+    Hiragana,
+    /// Direct input: every key is passed through to the application.
+    Alphanumeric,
+}
+
+impl InputMode {
+    /// Whether keys are composed.
+    pub fn is_composing(&self) -> bool {
+        matches!(self, InputMode::Hiragana)
+    }
+
+    /// The mode a toggle key switches to.
+    pub fn toggled(&self) -> Self {
+        match self {
+            InputMode::Hiragana => InputMode::Alphanumeric,
+            InputMode::Alphanumeric => InputMode::Hiragana,
+        }
+    }
+}
+
 /// Requests sent by a frontend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
@@ -141,6 +180,15 @@ pub enum Request {
         surface: String,
     },
     UserDictList,
+    /// Switches the session's mode (半角/全角, 英数/かな, Win+Space …).
+    ///
+    /// Frontends call this for every mode-key press instead of only painting a label: while a
+    /// session is [`InputMode::Alphanumeric`] it passes every key straight through, so the mode a
+    /// user sees is the mode the application actually gets.
+    SetInputMode {
+        session_id: SessionId,
+        mode: InputMode,
+    },
     Shutdown,
     GetConfig,
     SetConfig(NayutaConfig),
@@ -245,6 +293,9 @@ pub struct UiUpdate {
     pub candidates: Option<CandidateList>,
     /// `Some(ms)` arms the frontend's live-conversion timer, `None` disarms it.
     pub live_convert_after_ms: Option<u32>,
+    /// `Some` reports that the session's mode changed (a mode key, or a toggle during input), so
+    /// the frontend can repaint its own indicator from the value actually in effect.
+    pub mode: Option<InputMode>,
 }
 
 impl UiUpdate {
@@ -257,6 +308,7 @@ impl UiUpdate {
             aux_text: None,
             candidates: None,
             live_convert_after_ms: None,
+            mode: None,
         }
     }
 
@@ -293,6 +345,12 @@ impl UiUpdate {
     /// Builder: arm (or disarm) the frontend live-conversion timer.
     pub fn live_after(mut self, ms: Option<u32>) -> Self {
         self.live_convert_after_ms = ms;
+        self
+    }
+
+    /// Builder: report a mode change to the frontend.
+    pub fn mode(mut self, mode: InputMode) -> Self {
+        self.mode = Some(mode);
         self
     }
 }
