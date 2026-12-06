@@ -25,6 +25,14 @@ typedef enum {
 } NayutaPreeditStyle;
 
 /*
+ Input mode (`NayutaInputMode`).
+ */
+typedef enum {
+  NAYUTA_INPUT_HIRAGANA = 0,
+  NAYUTA_INPUT_ALPHANUMERIC = 1,
+} NayutaInputMode;
+
+/*
  Key codes understood by the daemon (`docs/PROTOCOL.md` §5).
  */
 typedef enum {
@@ -55,9 +63,37 @@ typedef enum {
 } NayutaKeyCode;
 
 /*
+ What a mode key does, as resolved against the shared keymap.
+ */
+typedef enum {
+  /*
+   Not a mode key, or no keymap is loaded: the frontend handles the key as usual.
+   */
+  NAYUTA_MODE_NONE = 0,
+  /*
+   Flip between Japanese and direct input.
+   */
+  NAYUTA_MODE_TOGGLE = 1,
+  /*
+   Switch to direct input (英数).
+   */
+  NAYUTA_MODE_ALPHANUMERIC = 2,
+  /*
+   Switch to Japanese input (かな).
+   */
+  NAYUTA_MODE_HIRAGANA = 3,
+} NayutaModeAction;
+
+/*
  Opaque client handle (`NayutaClient` in the generated header).
  */
 typedef struct NayutaClient NayutaClient;
+
+/*
+ A [`Keymap`] snapshot, so a C++ frontend can ask this library what a key means without
+ reimplementing chord matching or reading `config.toml` behind the daemon's back.
+ */
+typedef struct NayutaKeymap NayutaKeymap;
 
 /*
  One styled run of preedit text (`text` is UTF-8 and owned by the update).
@@ -94,6 +130,11 @@ typedef struct {
   size_t candidate_page_size;
   bool has_live_timer;
   uint32_t live_convert_after_ms;
+  /*
+   `has_mode` is `false` when this update reports no mode change.
+   */
+  bool has_mode;
+  NayutaInputMode mode;
 } NayutaUiUpdate;
 
 /*
@@ -170,6 +211,53 @@ NayutaUiUpdate *nayuta_session_focus_out(NayutaClient *client, uint64_t session_
  Resets the session.
  */
 NayutaUiUpdate *nayuta_session_reset(NayutaClient *client, uint64_t session_id);
+
+/*
+ Switches the session's input mode (`Request::SetInputMode`).
+
+ The frontend owns the authoritative mode (on Windows the TSF open/close compartment); calling
+ this keeps the daemon in step so it stops composing keys in direct input.
+ */
+NayutaUiUpdate *nayuta_session_set_input_mode(NayutaClient *client,
+                                              uint64_t session_id,
+                                              NayutaInputMode mode);
+
+/*
+ Fetches the keymap the daemon currently has, or `NULL` when the daemon is unreachable.
+
+ The daemon owns this value (`NayutaConfig::keymap`); a frontend that caches the result and
+ re-fetches on reconnection stays in step with the settings app.
+ */
+NayutaKeymap *nayuta_client_keymap(NayutaClient *client);
+
+/*
+ Frees a keymap returned by [`nayuta_client_keymap`]. Safe with `NULL`.
+ */
+void nayuta_keymap_free(NayutaKeymap *keymap);
+
+/*
+ Whether the user excluded the application named `process_name`, which may be `NULL`.
+
+ `path` is the executable's full path when the frontend can obtain it, or `NULL`. Matching rules
+ live in `nayuta_proto::exclusion`, so Windows and the Linux frontends cannot disagree about
+ whether `notepad.exe` is the same entry as `C:\Windows\System32\notepad.exe`.
+
+ Returns `false` for a `NULL` keymap or name: an unidentifiable host is not an excluded one.
+ */
+bool nayuta_keymap_excludes_app(const NayutaKeymap *keymap,
+                                const char *process_name,
+                                const char *path);
+
+/*
+ What `event` means as a mode key, given the frontend's current mode and composition state.
+
+ `open` is whether Japanese input is on; `composing` whether a preedit is on screen. Mirrors the
+ Windows TSF frontend, so both platforms resolve `Ctrl+Space` (and any user binding) identically.
+ */
+NayutaModeAction nayuta_keymap_resolve(const NayutaKeymap *keymap,
+                                       const NayutaKeyEvent *event,
+                                       bool open,
+                                       bool composing);
 
 /*
  Frees an update returned by this library. Safe with `NULL`.

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use nayuta_client::{ClientConfig, ClientError, NayutaClient};
 use nayuta_daemon::{DaemonConfig, DaemonError, DaemonHandle, DaemonServer};
+use nayuta_proto::keymap::{Action, Binding, Chord, KeyName, Keymap};
 use nayuta_proto::{EngineStatus, KeyCode, KeyEvent, Request, Response};
 
 fn assets_dir() -> Option<PathBuf> {
@@ -478,6 +479,74 @@ fn config_persists_to_toml_and_updates_active_sessions_live() {
     client.reset_learning().unwrap();
 
     client.destroy_session(session).unwrap();
+    handle.shutdown();
+    handle.join();
+}
+
+#[test]
+fn keymap_survives_a_set_config_round_trip_and_drops_reserved_chords() {
+    // P2: the TSF frontend never reads `config.toml` (an AppContainer host cannot see it) and
+    // fetches `Keymap` from this daemon instead, so the daemon's sanitisation is what the user
+    // actually ends up with. This pins the wire round trip and the repair rules.
+    let fixture = fixture("keymap");
+    let config_path = fixture._dir.path().join("config.toml");
+    let handle = DaemonServer::bind(DaemonConfig {
+        socket: fixture.socket.to_string_lossy().into_owned(),
+        data: Some(fixture.data.clone()),
+        config_path: config_path.clone(),
+        ..DaemonConfig::default()
+    })
+    .unwrap()
+    .spawn();
+
+    let mut client = connect(&fixture.socket.to_string_lossy());
+    assert!(client.status().is_ok());
+
+    // The default keymap reaches the frontend unchanged: 半角/全角, Alt+`, 英数, かな.
+    let initial = client.get_config().unwrap();
+    assert_eq!(initial.keymap, Keymap::default());
+    assert_eq!(initial.keymap.bindings.len(), 4);
+
+    // Adding Ctrl+Space is allowed; Ctrl+C is not (it would steal the host application's copy).
+    let mut config = initial.clone();
+    config.keymap.bindings.insert(
+        0,
+        Binding {
+            chord: Chord::ctrl(KeyName::Space),
+            action: Action::ToggleOpen,
+        },
+    );
+    config.keymap.bindings.push(Binding {
+        chord: Chord::ctrl(KeyName::Char('c')),
+        action: Action::ToggleOpen,
+    });
+    client.set_config(&config).unwrap();
+
+    let saved = client.get_config().unwrap();
+    assert_eq!(
+        saved.keymap.bindings.len(),
+        5,
+        "Ctrl+C must be dropped, Ctrl+Space kept"
+    );
+    assert_eq!(saved.keymap.bindings[0].chord, Chord::ctrl(KeyName::Space));
+    assert!(
+        saved
+            .keymap
+            .lookup(
+                KeyName::Space,
+                nayuta_proto::Modifiers {
+                    ctrl: true,
+                    ..nayuta_proto::Modifiers::none()
+                }
+            )
+            .is_some(),
+        "the fetched keymap must resolve Ctrl+Space"
+    );
+
+    // ...and it is on disk, so a daemon restart serves the same bindings.
+    let reloaded = nayuta_daemon::load_config_file(&config_path);
+    assert_eq!(reloaded.keymap, saved.keymap);
+
     handle.shutdown();
     handle.join();
 }

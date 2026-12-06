@@ -8,8 +8,8 @@ use std::fmt;
 
 use nayuta_engine::{Converter, BERT_MAX_CANDIDATES};
 use nayuta_proto::{
-    AutoEnglishConfig, CandidateList, EngineStatus, KeyCode, KeyEvent, NayutaConfig, PreeditSpan,
-    PreeditStyle, UiUpdate,
+    AutoEnglishConfig, CandidateList, EngineStatus, InputMode, KeyCode, KeyEvent, NayutaConfig,
+    PreeditSpan, PreeditStyle, UiUpdate,
 };
 
 use crate::romaji::{is_romaji_char, RomajiState};
@@ -161,6 +161,8 @@ pub struct Session {
     /// Whether the current `LatinComposing` session was entered automatically (from lowercase
     /// `AutoEnglishMode::Auto`) rather than explicitly via `Shift + letter`.
     auto_latin: bool,
+    /// Whether this session consumes keys ([`InputMode::Hiragana`]) or passes them all through.
+    mode: InputMode,
 }
 
 impl fmt::Debug for Session {
@@ -178,6 +180,7 @@ impl fmt::Debug for Session {
             .field("auto_return_to_japanese", &self.auto_return_to_japanese)
             .field("online_learning", &self.online_learning)
             .field("auto_latin", &self.auto_latin)
+            .field("mode", &self.mode)
             .finish()
     }
 }
@@ -248,6 +251,7 @@ impl Session {
             auto_return_to_japanese: true,
             online_learning: true,
             auto_latin: false,
+            mode: InputMode::Hiragana,
         }
     }
 
@@ -330,6 +334,10 @@ impl Session {
         converter: &dyn Converter,
         engine_status: EngineStatus,
     ) -> UiUpdate {
+        // 英字/直接入力 mode: nothing is composed, so every key belongs to the application.
+        if self.mode == InputMode::Alphanumeric {
+            return UiUpdate::passthrough();
+        }
         match self.state {
             SessionState::Idle => self.key_idle(key),
             SessionState::Composing => {
@@ -435,6 +443,37 @@ impl Session {
         let handled = self.state != SessionState::Idle;
         self.reset_state();
         self.empty_ui(handled)
+    }
+
+    /// Current [`InputMode`].
+    pub fn input_mode(&self) -> InputMode {
+        self.mode
+    }
+
+    /// Switches to `mode` (`Request::SetInputMode`).
+    ///
+    /// A mode key pressed mid-composition commits what is already typed instead of dropping it
+    /// (matching MS-IME: 変換中に半角/全角を押すと確定してから切り替わる), then the session is
+    /// cleared. In [`InputMode::Alphanumeric`] every later key is passed through untouched, which
+    /// is what makes 英数 / 半角全角 actually stop Japanese input rather than only relabel it.
+    pub fn set_input_mode(&mut self, mode: InputMode) -> UiUpdate {
+        if mode == self.mode {
+            return self.current_ui(false);
+        }
+        // `commit_reading_as_hiragana` resets the state machine, so clearing here would drop the
+        // pending romaji a second time (and, in `LatinComposing`, the typed latin text).
+        let update = if self.state == SessionState::Idle {
+            self.empty_ui(true)
+        } else {
+            self.commit_reading_as_hiragana()
+        };
+        self.mode = mode;
+        update.mode(mode).handled(true)
+    }
+
+    /// Toggles between [`InputMode::Hiragana`] and [`InputMode::Alphanumeric`].
+    pub fn toggle_input_mode(&mut self) -> UiUpdate {
+        self.set_input_mode(self.mode.toggled())
     }
 
     // ------------------------------------------------------------- handlers

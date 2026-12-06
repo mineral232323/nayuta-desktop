@@ -9,11 +9,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nayuta_client_ffi::{
-    nayuta_client_free, nayuta_client_new, nayuta_client_status_code, nayuta_session_create,
-    nayuta_session_destroy, nayuta_session_focus_out, nayuta_session_process_key,
-    nayuta_session_reset, nayuta_session_select_candidate,
-    nayuta_session_trigger_live_convert, nayuta_ui_update_free, NayutaClient, NayutaKeyCode,
-    NayutaKeyEvent, NayutaPreeditStyle, NayutaUiUpdate,
+    nayuta_client_free, nayuta_client_keymap, nayuta_client_new, nayuta_client_status_code,
+    nayuta_keymap_free, nayuta_keymap_resolve, nayuta_session_create, nayuta_session_destroy,
+    nayuta_session_focus_out, nayuta_session_process_key, nayuta_session_reset,
+    nayuta_session_select_candidate, nayuta_session_set_input_mode,
+    nayuta_session_trigger_live_convert, nayuta_ui_update_free, NayutaClient, NayutaInputMode,
+    NayutaKeyCode, NayutaKeyEvent, NayutaModeAction, NayutaPreeditStyle, NayutaUiUpdate,
 };
 use nayuta_daemon::{DaemonConfig, DaemonHandle, DaemonServer};
 use nayuta_proto::SOCKET_ENV;
@@ -407,4 +408,129 @@ fn generated_header_compiles_as_c_and_cpp() {
     ] {
         assert!(header.contains(symbol), "header is missing {symbol}");
     }
+}
+
+#[test]
+fn keymap_and_input_mode_reach_a_cpp_frontend() {
+    // fcitx5 asks this library what a key means instead of matching chords itself, so the C shape
+    // of the keymap and of `SetInputMode` is part of the frontend contract.
+    let Some(assets) = assets_dir() else {
+        eprintln!("skipping: assets not available");
+        return;
+    };
+    let _guard = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("keymap-ffi.sock");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::env::set_var(SOCKET_ENV, &socket);
+
+    let handle = DaemonServer::bind(DaemonConfig {
+        socket: socket.to_string_lossy().into_owned(),
+        assets: Some(assets),
+        data: Some(data),
+        intra_threads: Some(1),
+        ..DaemonConfig::default()
+    })
+    .unwrap()
+    .spawn();
+
+    let name = CString::new("ffi-keymap").unwrap();
+    let client = nayuta_client_new(name.as_ptr());
+    assert!(!client.is_null());
+
+    let keymap = nayuta_client_keymap(client);
+    assert!(!keymap.is_null(), "a connected client hands out the keymap");
+
+    // Default keymap: 半角/全角 toggles, 英数 closes, かな opens, Ctrl+Space is unbound.
+    let half_width = code_key(NayutaKeyCode::NayutaKeyHiraganaKatakana);
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, &half_width, true, false),
+        NayutaModeAction::NayutaModeToggle
+    );
+    let eisu = code_key(NayutaKeyCode::NayutaKeyEisu);
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, &eisu, true, false),
+        NayutaModeAction::NayutaModeAlphanumeric
+    );
+    let kana = code_key(NayutaKeyCode::NayutaKeyMuhenkan);
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, &kana, true, false),
+        NayutaModeAction::NayutaModeNone,
+        "無変換 is cancelled, not a mode key"
+    );
+    let mut space = code_key(NayutaKeyCode::NayutaKeySpace);
+    space.ctrl = true;
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, &space, true, false),
+        NayutaModeAction::NayutaModeNone,
+        "Ctrl+Space is deliberately unbound by default"
+    );
+    // Plain typing is never a mode key.
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, &char_key('a'), true, false),
+        NayutaModeAction::NayutaModeNone
+    );
+    // NULL keymap / NULL event are safe and mean "not a mode key".
+    assert_eq!(
+        nayuta_keymap_resolve(ptr::null(), &half_width, true, false),
+        NayutaModeAction::NayutaModeNone
+    );
+    assert_eq!(
+        nayuta_keymap_resolve(keymap, ptr::null(), true, false),
+        NayutaModeAction::NayutaModeNone
+    );
+    nayuta_keymap_free(keymap);
+    nayuta_keymap_free(ptr::null_mut());
+
+    // SetInputMode: Japanese typing composes, direct input passes everything through, and the
+    // switch commits whatever was being composed.
+    let session = nayuta_session_create(client);
+    assert_ne!(session, 0);
+    let mut update = take_update(nayuta_session_process_key(
+        client,
+        session,
+        char_key('k'),
+        ptr::null(),
+    ));
+    assert!(update.handled && !update.preedit.is_empty());
+
+    update = take_update(nayuta_session_set_input_mode(
+        client,
+        session,
+        NayutaInputMode::NayutaInputAlphanumeric,
+    ));
+    assert!(update.ok);
+    assert!(update.handled);
+    assert!(
+        update.commit_text.is_some(),
+        "the pending reading is committed, not dropped"
+    );
+
+    update = take_update(nayuta_session_process_key(
+        client,
+        session,
+        char_key('k'),
+        ptr::null(),
+    ));
+    assert!(!update.handled, "direct input belongs to the application");
+    assert!(update.preedit.is_empty());
+
+    update = take_update(nayuta_session_set_input_mode(
+        client,
+        session,
+        NayutaInputMode::NayutaInputHiragana,
+    ));
+    assert!(update.ok);
+    update = take_update(nayuta_session_process_key(
+        client,
+        session,
+        char_key('k'),
+        ptr::null(),
+    ));
+    assert!(update.handled, "Japanese input composes again");
+
+    nayuta_session_destroy(client, session);
+    nayuta_client_free(client);
+    take_down(handle);
 }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use nayuta_engine::{Converter, EnglishWordList, Segment as EngineSegment};
-use nayuta_proto::{EngineStatus, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate};
+use nayuta_proto::{EngineStatus, InputMode, KeyCode, KeyEvent, Modifiers, PreeditStyle, UiUpdate};
 use nayuta_session::{AutoEnglishMode, RomajiState, Session, SessionState};
 
 /// (context, reading, candidates, chosen) recorded by every `learn` call.
@@ -1089,4 +1089,79 @@ fn escape_and_shift_enter_let_user_commit_hiragana_after_live_conversion() {
     assert_eq!(direct.commit_text.as_deref(), Some("きょう"));
     assert_eq!(session.state(), SessionState::Idle);
     assert!(converter.learned().is_empty());
+}
+
+// ---------------------------------------------------------------- input mode
+
+#[test]
+fn alphanumeric_mode_passes_every_key_through() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    let switched = session.set_input_mode(InputMode::Alphanumeric);
+    assert_eq!(session.input_mode(), InputMode::Alphanumeric);
+    assert_eq!(switched.mode, Some(InputMode::Alphanumeric));
+    assert!(switched.handled);
+    assert!(switched.preedit.is_empty());
+
+    // `k` would normally start か; in direct input it belongs to the application.
+    let passed = send(&mut session, KeyEvent::ch('k'), &converter, READY);
+    assert!(!passed.handled);
+    assert!(passed.preedit.is_empty());
+    assert!(passed.commit_text.is_none());
+    assert_eq!(session.state(), SessionState::Idle);
+
+    // Space and Enter are the application's too, and nothing is composed.
+    assert!(!send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY).handled);
+    assert_eq!(session.reading(), "");
+
+    // Back to Japanese: typing composes again.
+    let back = session.toggle_input_mode();
+    assert_eq!(back.mode, Some(InputMode::Hiragana));
+    let update = type_text(&mut session, "kyou", &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(span_texts(&update), vec!["きょう"]);
+}
+
+#[test]
+fn switching_mode_mid_composition_commits_instead_of_dropping_the_preedit() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+    assert_eq!(session.state(), SessionState::Composing);
+
+    let switched = session.set_input_mode(InputMode::Alphanumeric);
+    // MS-IME behaviour: the pending reading is committed, then the mode changes.
+    assert_eq!(switched.commit_text.as_deref(), Some("きょう"));
+    assert!(switched.preedit.is_empty());
+    assert!(switched.handled);
+    assert_eq!(switched.mode, Some(InputMode::Alphanumeric));
+    assert_eq!(session.state(), SessionState::Idle);
+    assert_eq!(session.reading(), "");
+}
+
+#[test]
+fn switching_to_the_current_mode_is_a_no_op() {
+    let converter = MockConverter::default();
+    let mut session = session();
+    type_text(&mut session, "kyou", &converter, READY);
+
+    let same = session.set_input_mode(InputMode::Hiragana);
+    // Nothing is committed and the preedit survives.
+    assert!(same.commit_text.is_none());
+    assert_eq!(span_texts(&same), vec!["きょう"]);
+    assert_eq!(session.state(), SessionState::Composing);
+    assert_eq!(session.reading(), "きょう");
+}
+
+#[test]
+fn toggling_from_idle_reports_the_new_mode_without_committing() {
+    let mut session = session();
+    let update = session.toggle_input_mode();
+    assert_eq!(update.mode, Some(InputMode::Alphanumeric));
+    assert!(update.commit_text.is_none());
+    assert!(update.handled);
+
+    let again = session.toggle_input_mode();
+    assert_eq!(again.mode, Some(InputMode::Hiragana));
 }

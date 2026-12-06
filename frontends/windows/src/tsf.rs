@@ -17,32 +17,42 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
-use nayuta_proto::{Modifiers, UiUpdate};
+use nayuta_proto::keymap::Action;
+use nayuta_proto::{KeyCode, KeyEvent, Modifiers, UiUpdate};
 use windows::core::{
-    implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, BOOL, GUID,
+    implement, ComObject, Error, IUnknown, IUnknownImpl, Interface, Ref, Result, BOOL, GUID, PWSTR,
 };
 use windows::Win32::Foundation::{
-    CLASS_E_NOAGGREGATION, E_INVALIDARG, E_POINTER, FALSE, LPARAM, POINT, RECT, TRUE, WPARAM,
+    CloseHandle, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_POINTER, FALSE, LPARAM, POINT, RECT, TRUE,
+    WPARAM,
 };
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I2, VT_I4, VT_INT, VT_UI4};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardState, MapVirtualKeyW, ToUnicodeEx, MAPVK_VK_TO_VSC, VK_CONTROL,
     VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{
-    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartmentMgr,
-    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
-    ITfDisplayAttributeInfo, ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl,
-    ITfDocumentMgr, ITfEditSession, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr,
-    ITfLangBarItemMgr, ITfSource, ITfTextInputProcessor, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr,
-    ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, ITfCategoryMgr, ITfCompartment,
+    ITfCompartmentEventSink, ITfCompartmentEventSink_Impl, ITfCompartmentMgr, ITfComposition,
+    ITfCompositionSink, ITfCompositionSink_Impl, ITfContext, ITfDisplayAttributeInfo,
+    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditSession,
+    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItemMgr, ITfSource,
+    ITfTextInputProcessor, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
+    ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+};
 
+use crate::app_filter::{FocusedApp, ProcessIdentity};
 use crate::candidate_window::CandidateWindow;
+use crate::keymap_cache::{KeymapCache, RefreshHandle};
 use crate::client::TsfClient;
 use crate::display_attr;
 use crate::edit_session::{take_slot, DisplayAtoms, ReadContextSession, RenderEditSession};
@@ -58,10 +68,23 @@ struct ServiceState {
     thread_mgr: Option<ITfThreadMgr>,
     keystroke_mgr: Option<ITfKeystrokeMgr>,
     thread_event_source: Option<(ITfSource, u32)>,
+    /// `ITfSource` of the open/close compartment plus the cookie of the advised sink.
+    openclose_sink: Option<(ITfCompartment, u32)>,
     /// `ITfClientId` handed out by TSF in `Activate`.
     client_id: u32,
     /// Keyboard open/close compartment state (Japanese input ON/OFF).
     open: bool,
+    /// Mode-switch bindings; refreshed from the daemon in the background.
+    keymap: KeymapCache,
+    /// Background keymap refresher, alive while this service is activated.
+    keymap_refresh: Option<RefreshHandle>,
+    /// Focused window and its process, so an excluded application is never taken over.
+    focused_app: FocusedApp,
+    /// Whether `open` was forced off because the focused application is excluded.
+    ///
+    /// Remembered so leaving the application restores the user's own mode instead of turning
+    /// Japanese input back on everywhere.
+    excluded_suppression: bool,
     client: TsfClient,
     atoms: DisplayAtoms,
     composition: Option<ITfComposition>,
@@ -86,8 +109,13 @@ impl ServiceState {
             thread_mgr: None,
             keystroke_mgr: None,
             thread_event_source: None,
+            openclose_sink: None,
             client_id: 0,
             open: true,
+            keymap: load_keymap(),
+            keymap_refresh: None,
+            focused_app: FocusedApp::new(),
+            excluded_suppression: false,
             client: TsfClient::for_module(),
             atoms: DisplayAtoms::default(),
             composition: None,
@@ -108,6 +136,7 @@ struct Sinks {
     key: ITfKeyEventSink,
     thread: ITfThreadMgrEventSink,
     composition: ITfCompositionSink,
+    compartment: ITfCompartmentEventSink,
 }
 
 /// The Nayuta TSF text service.
@@ -117,6 +146,7 @@ struct Sinks {
     ITfThreadMgrEventSink,
     ITfKeyEventSink,
     ITfCompositionSink,
+    ITfCompartmentEventSink,
     ITfDisplayAttributeProvider
 )]
 pub struct NayutaTextService {
@@ -210,14 +240,23 @@ impl NayutaTextService {
                 DisplayAtoms::default()
             }
         };
-        // Always start activated threads in Japanese mode rather than inheriting Windows'
-        // default closed compartment state.
-        let open = true;
+        // The TSF open/close compartment is the single source of truth for Japanese input ON/OFF:
+        // adopt whatever the thread already holds so a mode chosen earlier (Win+Space, the taskbar
+        // indicator, another text service) is not silently overridden. A thread that has never seen
+        // the compartment starts in Japanese mode, as before.
+        let open = read_compartment_open(&state).unwrap_or(true);
+        state.open = open;
+        let openclose_sink = advise_openclose(&mut state, &sinks.compartment);
         write_open(&mut state, open);
 
         state.window = CandidateWindow::new();
         let weak = Rc::downgrade(&self.state);
         state.timer = LiveTimer::new(Rc::new(move || live_timer_fired(&weak)));
+
+        // The keymap lives in the daemon (an AppContainer host cannot read `config.toml`), so
+        // start the refresher here: one request now, then one per minute until deactivate.
+        let keymap_refresh = state.keymap.spawn_refresh(state.client.config().clone());
+        state.keymap_refresh = keymap_refresh;
 
         let langbar = add_langbar(&mut state, thread_mgr, &shared);
         tracing::info!(
@@ -226,6 +265,7 @@ impl NayutaTextService {
             thread_sink,
             key_sink,
             langbar,
+            openclose_sink,
             daemon_endpoint = %state.client.config().endpoint,
             "nayuta text service activated"
         );
@@ -248,11 +288,21 @@ impl NayutaTextService {
         if let (Some(mgr), Some(langbar)) = (state.langbar_mgr.take(), state.langbar.take()) {
             let _ = unsafe { mgr.RemoveItem(&langbar.item) };
         }
+        if let Some((compartment, cookie)) = state.openclose_sink.take() {
+            if let Ok(source) = compartment.cast::<ITfSource>() {
+                let _ = unsafe { source.UnadviseSink(cookie) };
+            }
+        }
         if let Some((source, cookie)) = state.thread_event_source.take() {
             let _ = unsafe { source.UnadviseSink(cookie) };
         }
         if let Some(keystroke_mgr) = state.keystroke_mgr.take() {
             let _ = unsafe { keystroke_mgr.UnadviseKeyEventSink(state.client_id) };
+        }
+        // Stop the refresher before the client is torn down, so it never sees a half-closed
+        // daemon connection.
+        if let Some(handle) = state.keymap_refresh.take() {
+            handle.shutdown();
         }
         state.client.shutdown();
         // Break the reference cycles this object holds on itself.
@@ -303,6 +353,7 @@ fn activate_self(
         key: object.to_interface(),
         thread: object.to_interface(),
         composition: object.to_interface(),
+        compartment: object.to_interface(),
     };
     service.activate(&thread_mgr, tid, sinks)
 }
@@ -352,14 +403,23 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> Result<BOOL> {
-        let Ok(state) = self.state.try_borrow() else {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
             tracing::debug!("OnTestKeyDown: state borrowed; passing key through");
             return Ok(FALSE);
         };
+        // An excluded application (game, remote desktop, editor with its own completion) gets
+        // every key verbatim, including the mode keys: the user asked us not to interfere.
+        if exclusion_gate(&mut state) {
+            return Ok(FALSE);
+        }
         let vk = virtual_key(wparam);
         let modifiers = current_modifiers();
         let translated = translated_char(vk);
+        // One read-lock acquisition, then pure functions: the key path must stay allocation-free
+        // and must not touch the refresh thread's state beyond this snapshot.
+        let keymap = state.keymap.current();
         let eat = keys::should_eat_key(
+            &keymap,
             vk,
             translated,
             modifiers,
@@ -404,29 +464,63 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
                 }
             },
         };
-        let (open, composing) = match self.state.try_borrow() {
-            Ok(state) => (state.open, state.composition.is_some()),
+        let vk = virtual_key(wparam);
+        // The exclusion gate mutates the cache (one lookup per focus change), so it needs a
+        // mutable borrow before the decision borrow below.
+        match self.state.try_borrow_mut() {
+            Ok(mut state) => {
+                if exclusion_gate(&mut state) {
+                    return Ok(FALSE);
+                }
+            }
+            Err(_) => {
+                tracing::debug!("OnKeyDown: state borrowed; passing key through");
+                return Ok(FALSE);
+            }
+        }
+        let modifiers = current_modifiers();
+        let translated = translated_char(vk);
+        // One borrow for every decision: these are pure functions of the state and the keymap.
+        let (open, composing, mode, eat) = match self.state.try_borrow() {
+            Ok(state) => {
+                let composing = state.composition.is_some();
+                let keymap = state.keymap.current();
+                let mode = keys::mode_action(
+                    &keymap,
+                    vk,
+                    translated,
+                    modifiers,
+                    state.open,
+                    composing,
+                );
+                let eat = keys::should_eat_key(
+                    &keymap,
+                    vk,
+                    translated,
+                    modifiers,
+                    state.open,
+                    composing,
+                );
+                (state.open, composing, mode, eat)
+            }
             Err(_) => {
                 tracing::debug!("OnKeyDown: state borrowed; passing key through");
                 return Ok(FALSE);
             }
         };
-
-        let vk = virtual_key(wparam);
-        let modifiers = current_modifiers();
-        if keys::is_ime_toggle_key(vk, modifiers) {
+        if let Some(action) = mode {
             tracing::info!(
                 vk = format_args!("{vk:#04x}"),
                 ?modifiers,
                 open,
-                "IME toggle key"
+                composing,
+                ?action,
+                "IME mode key"
             );
-            toggle_open(&self.state, &context);
+            apply_toggle_action(&self.state, Some(&context), action);
             return Ok(TRUE);
         }
 
-        let translated = translated_char(vk);
-        let eat = keys::should_eat_key(vk, translated, modifiers, open, composing);
         tracing::debug!(
             vk = format_args!("{vk:#04x}"),
             ?modifiers,
@@ -518,6 +612,55 @@ impl ITfCompositionSink_Impl for NayutaTextService_Impl {
             }
             let _ = state.client.reset();
         }
+        Ok(())
+    }
+}
+
+impl ITfCompartmentEventSink_Impl for NayutaTextService_Impl {
+    fn OnChange(&self, rguid: *const GUID) -> Result<()> {
+        if rguid.is_null() {
+            return Ok(());
+        }
+        let guid = unsafe { *rguid };
+        if guid != GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+            return Ok(());
+        }
+        // The compartment is the source of truth. This fires both for our own `SetValue` and for
+        // a mode change made by Windows (Win+Space, the taskbar indicator, another text service),
+        // so the stored flag is re-read rather than inferred.
+        let (open, sinks, stranded) = {
+            let Ok(mut state) = self.state.try_borrow_mut() else {
+                // Re-entered from inside our own `SetValue`: the writer already mirrored the flag
+                // and repaints the language bar itself.
+                return Ok(());
+            };
+            let Some(open) = read_compartment_open(&state) else {
+                return Ok(());
+            };
+            if state.open == open {
+                return Ok(());
+            }
+            state.open = open;
+            // A composition left behind by an external close would keep its underline on screen
+            // while the keys start going to the application, so it is settled here too — the
+            // same commit-then-switch the keyboard path does.
+            let stranded = if !open && state.composition.is_some() {
+                state.context.clone()
+            } else {
+                None
+            };
+            (
+                open,
+                state.langbar.as_ref().map(|bar| bar.sinks.clone()),
+                stranded,
+            )
+        };
+        tracing::info!(open, "IME mode changed externally");
+        if let Some(context) = stranded {
+            commit_and_clear(&self.state, &context, true);
+        }
+        // Repaint after the borrow ends: `OnUpdate` re-enters this item's `GetText`/`GetStatus`.
+        crate::langbar::notify_update(sinks.as_ref());
         Ok(())
     }
 }
@@ -824,47 +967,239 @@ fn focus_out(state: &Rc<RefCell<ServiceState>>) {
     state.composition = None;
     state.context = None;
     state.caret = None;
+    // Leaving the window must re-query on the next one, even if it is the same application: the
+    // user may have changed the exclusion list in between.
+    state.focused_app.invalidate();
 }
 
-/// Toggles Japanese input ON/OFF, clearing the composition and the daemon session first.
-fn toggle_open(state: &Rc<RefCell<ServiceState>>, context: &ITfContext) {
-    let Ok(open) = state.try_borrow().map(|state| state.open) else {
-        return;
+/// Returns the thread's keyboard open/close compartment, when the thread manager has one.
+fn openclose_compartment(state: &ServiceState) -> Option<ITfCompartment> {
+    let thread_mgr = state.thread_mgr.as_ref()?;
+    let compartments = thread_mgr.cast::<ITfCompartmentMgr>().ok()?;
+    unsafe { compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) }.ok()
+}
+
+/// Reads the open/close state stored in the TSF compartment.
+fn read_compartment_open(state: &ServiceState) -> Option<bool> {
+    let compartment = openclose_compartment(state)?;
+    let value = unsafe { compartment.GetValue() }.ok()?;
+    variant_bool(&value)
+}
+
+/// The mode-switch keymap used by this service.
+///
+/// `KeymapCache::new` starts with `Keymap::default()` (the previously hard-coded behaviour) and a
+/// background thread refreshes it from `nayuta-daemon` (`GetConfig`); see
+/// [`crate::keymap_cache`]. The file is never read directly here: an AppContainer host (Win11
+/// Notepad, Edge) sees a redirected, empty `%APPDATA%`.
+fn load_keymap() -> KeymapCache {
+    KeymapCache::new()
+}
+
+/// Applies one mode-key action to the Japanese input state.
+///
+/// A live composition is committed first (with the text the user can see) instead of being
+/// thrown away, which is what MS-IME and Google 日本語入力 do — a mistyped 半角/全角 must not
+/// delete what was typed. Then the session is reset and the open/close compartment is written;
+/// the `ITfCompartmentEventSink` callback that write provokes keeps `state.open` in sync with a
+/// mode change made by Windows itself, and both paths repaint the language bar.
+fn apply_toggle_action(
+    state: &Rc<RefCell<ServiceState>>,
+    context: Option<&ITfContext>,
+    action: Action,
+) {
+    let (open, composing) = match state.try_borrow() {
+        Ok(state) => (state.open, state.composition.is_some()),
+        Err(_) => return,
     };
-    // An empty preedit ends the composition and hides the candidate window.
-    apply_update(state, context, UiUpdate::passthrough());
+    let target = match action {
+        Action::ToHiragana | Action::ToHiraganaOnly => true,
+        Action::ToAlphanumeric => false,
+        Action::ToggleOpen => !open,
+    };
+
+    // A composition that is already in the requested mode is left alone; switching *out* of a
+    // composition commits what the user can see rather than deleting it.
+    if let Some(context) = context {
+        if composing && target == open {
+            return;
+        }
+        commit_and_clear(state, context, composing && target != open);
+    }
+
     let Ok(mut state) = state.try_borrow_mut() else {
         return;
     };
     state.composition = None;
     let _ = state.client.reset();
-    write_open(&mut state, !open);
-    // Repaint after the borrow ends: `OnUpdate` re-enters this item's `GetText`/`GetStatus`,
-    // which read the same state.
-    let langbar = state.langbar.as_ref().map(|langbar| langbar.sinks.clone());
+    if target == state.open {
+        return;
+    }
+    write_open(&mut state, target);
+    let sinks = state.langbar.as_ref().map(|bar| bar.sinks.clone());
     drop(state);
-    crate::langbar::notify_update(langbar.as_ref());
-    tracing::debug!(open = !open, "IME toggled");
+    // Repaint here as well as in `OnChange`: TSF may deliver that callback synchronously from
+    // inside `SetValue`, where the state is still borrowed and the sink has to bail out.
+    crate::langbar::notify_update(sinks.as_ref());
+    tracing::info!(open = target, ?action, "IME toggled");
+}
+
+/// Commits (or drops) the daemon-side composition and applies the resulting update.
+///
+/// Both branches end the host composition: the commit path writes the text into the composition
+/// range and ends it (`edit_session.rs::commit_into_composition`), the other clears the range and
+/// ends it (`edit_session.rs::clear_preedit`).
+fn commit_and_clear(state: &Rc<RefCell<ServiceState>>, context: &ITfContext, commit: bool) {
+    let sent = match state.try_borrow_mut() {
+        Ok(mut state) if commit && state.client.session().is_some() => state
+            .client
+            .process_key(&KeyEvent::plain(KeyCode::Enter), None),
+        Ok(mut state) => state.client.reset(),
+        Err(_) => None,
+    };
+    apply_update(state, context, sent.unwrap_or_else(UiUpdate::passthrough));
+}
+
+/// Identifies the process owning the foreground window.
+///
+/// `PROCESS_QUERY_LIMITED_INFORMATION` deliberately: it is the only access right that succeeds on
+/// a higher-integrity process (Task Manager, an elevated console) without `SeDebugPrivilege`, and
+/// on protected processes it simply fails. A failure means "unknown", which is not "excluded" —
+/// see [`FocusedApp::is_excluded`].
+fn foreground_process() -> Option<ProcessIdentity> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_invalid() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as u32;
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    // Close before returning, on every path: an exit here would leak a handle per focus change.
+    let _ = unsafe { CloseHandle(process) };
+    queried.ok()?;
+    let path = String::from_utf16_lossy(&buffer[..length as usize]);
+    Some(ProcessIdentity::from_path(&path))
+}
+
+/// Refreshes the focused-application cache and reports whether the host is excluded.
+///
+/// Called from both key sinks: `OnTestKeyDown` decides whether we may claim the key, `OnKeyDown`
+/// acts on it, and a key claimed by one but passed by the other would be swallowed outright.
+fn excluded_focused_app(state: &mut ServiceState) -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if !hwnd.is_invalid() {
+        let handle = hwnd.0 as u64;
+        state.focused_app.refresh(handle, foreground_process);
+    }
+    let exclusions = state.keymap.exclusions();
+    state.focused_app.is_excluded(&exclusions)
+}
+
+/// Applies the exclusion gate, returning `true` when the key must be passed through untouched.
+///
+/// When the focused application becomes excluded the text service closes Japanese input (the
+/// compartment other text services and the taskbar read) and remembers that it did so, so losing
+/// focus restores the user's own mode rather than leaving Japanese input enabled everywhere.
+fn exclusion_gate(state: &mut ServiceState) -> bool {
+    let excluded = excluded_focused_app(state);
+    if excluded && !state.excluded_suppression {
+        state.excluded_suppression = true;
+        tracing::info!(
+            app = ?state.focused_app.identity(),
+            "focused application is excluded; closing Japanese input"
+        );
+        write_open(state, false);
+    } else if !excluded && state.excluded_suppression {
+        state.excluded_suppression = false;
+        tracing::info!("focused application is no longer excluded; reopening Japanese input");
+        write_open(state, true);
+    }
+    excluded
 }
 
 /// Writes `open` into the service state and the TSF keyboard open/close compartment.
 fn write_open(state: &mut ServiceState, open: bool) {
     state.open = open;
-    let Some(thread_mgr) = &state.thread_mgr else {
-        return;
-    };
-    let Ok(compartments) = thread_mgr.cast::<ITfCompartmentMgr>() else {
-        return;
-    };
-    let Ok(compartment) =
-        (unsafe { compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) })
-    else {
+    let Some(compartment) = openclose_compartment(state) else {
         return;
     };
     let value = VARIANT::from(i32::from(open));
     let _ = unsafe { compartment.SetValue(state.client_id, &value) };
 }
 
+/// Advises this object as `ITfCompartmentEventSink` on the open/close compartment.
+///
+/// Without it, Win+Space, the taskbar input indicator or another text service switching the
+/// profile leaves `state.open` stale, and the language-bar text and key routing disagree with what
+/// Windows thinks the mode is.
+fn advise_openclose(state: &mut ServiceState, sink: &ITfCompartmentEventSink) -> bool {
+    let Some(compartment) = openclose_compartment(state) else {
+        tracing::warn!("keyboard open/close compartment unavailable; mode changes are not tracked");
+        return false;
+    };
+    let source = match compartment.cast::<ITfSource>() {
+        Ok(source) => source,
+        Err(error) => {
+            tracing::warn!(%error, "open/close compartment has no ITfSource");
+            return false;
+        }
+    };
+    let unknown: IUnknown = match sink.cast() {
+        Ok(unknown) => unknown,
+        Err(error) => {
+            tracing::warn!(%error, "compartment sink is not an IUnknown");
+            return false;
+        }
+    };
+    match unsafe { source.AdviseSink(&<ITfCompartmentEventSink as Interface>::IID, &unknown) } {
+        Ok(cookie) => {
+            state.openclose_sink = Some((compartment, cookie));
+            tracing::info!(cookie, "advised ITfCompartmentEventSink(open/close)");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(%error, "AdviseSink(ITfCompartmentEventSink) failed");
+            false
+        }
+    }
+}
+
+/// Reads a compartment `VARIANT` as a boolean.
+///
+/// TSF stores the open/close flag as `VT_I4` (`1`/`0`), but the interface is a general-purpose
+/// `VARIANT` compartment, so every integer and boolean shape is accepted.
+fn variant_bool(value: &VARIANT) -> Option<bool> {
+    unsafe {
+        let vartype = value.Anonymous.Anonymous.vt;
+        let body = &value.Anonymous.Anonymous.Anonymous;
+        if vartype == VT_BOOL {
+            return Some(body.boolVal.0 != 0);
+        }
+        let numeric = if vartype == VT_I2 {
+            i64::from(body.iVal)
+        } else if vartype == VT_I4 || vartype == VT_INT {
+            i64::from(body.lVal)
+        } else if vartype == VT_UI4 {
+            i64::from(body.ulVal)
+        } else {
+            return None;
+        };
+        Some(numeric != 0)
+    }
+}
 
 /// Creates the language-bar button and adds it to the thread's item manager.
 ///
@@ -922,36 +1257,13 @@ fn add_langbar(
 
 /// Toggles Japanese input from the language-bar button, where no TSF context is available.
 fn toggle_open_from_langbar(state: &Rc<RefCell<ServiceState>>) {
-    // Ending a live composition inside the document is what removes the preedit underline; the
-    // same empty-preedit update the keyboard toggle path uses does that.
-    let (composing, context) = match state.try_borrow() {
-        Ok(state) => (state.composition.is_some(), state.context.clone()),
+    let context = match state.try_borrow() {
+        Ok(state) => state.context.clone(),
         Err(_) => return,
     };
-    if let (true, Some(context)) = (composing, context) {
-        let update = match state.try_borrow_mut() {
-            Ok(mut state) => state.client.reset(),
-            Err(_) => None,
-        };
-        apply_update(
-            state,
-            &context,
-            update.unwrap_or_else(UiUpdate::passthrough),
-        );
-    }
-    let sinks = {
-        let Ok(mut state) = state.try_borrow_mut() else {
-            return;
-        };
-        state.composition = None;
-        let _ = state.client.reset();
-        let open = !state.open;
-        write_open(&mut state, open);
-        tracing::info!(open, "IME toggled from the language-bar button");
-        state.langbar.as_ref().map(|langbar| langbar.sinks.clone())
-    };
-    // Repaint outside the borrow: `OnUpdate` re-enters `GetText`/`GetStatus`.
-    crate::langbar::notify_update(sinks.as_ref());
+    // One path for the keyboard, the language bar and the compartment sink: the compartment
+    // callback repaints the button, so no extra `notify_update` is needed here.
+    apply_toggle_action(state, context.as_ref(), Action::ToggleOpen);
 }
 
 /// Registers the three display attribute GUIDs and returns their `TfGuidAtom`s.

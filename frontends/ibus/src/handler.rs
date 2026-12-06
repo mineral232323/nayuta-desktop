@@ -4,7 +4,8 @@
 //! request against the daemon, and renders the returned `UiUpdate` as [`EngineEvent`]s. It owns no
 //! D-Bus object and no async runtime, so it is exercised directly by the unit tests.
 
-use nayuta_proto::{KeyCode, KeyEvent, SessionId, UiUpdate};
+use nayuta_proto::keymap::{Action, Ctx, KeyName, Keymap, Resolution};
+use nayuta_proto::{InputMode, KeyCode, KeyEvent, SessionId, UiUpdate};
 
 use crate::backend::Backend;
 use crate::events::{EngineEvent, EventSink};
@@ -35,6 +36,8 @@ pub struct EngineHandler<B: Backend, S: EventSink> {
     lookup_visible: bool,
     aux_visible: bool,
     enabled: bool,
+    keymap: Keymap,
+    mode: InputMode,
 }
 
 impl<B: Backend, S: EventSink> EngineHandler<B, S> {
@@ -51,7 +54,27 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             lookup_visible: false,
             aux_visible: false,
             enabled: true,
+            keymap: Keymap::default(),
+            mode: InputMode::Hiragana,
         }
+    }
+
+    /// Replaces the mode-key map (from `NayutaConfig::keymap` via `GetConfig`).
+    ///
+    /// The IBus engine never reads `config.toml` itself: the daemon owns the file and hands the
+    /// sanitized map over, so a desktop session and the daemon can never disagree.
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = keymap;
+    }
+
+    /// The mode-key map in use.
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    /// The mode the daemon last reported.
+    pub fn input_mode(&self) -> InputMode {
+        self.mode
     }
 
     /// The event sink.
@@ -120,9 +143,26 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
         }
     }
 
+    /// Loads the mode-key map from the daemon (best effort, called on every `FocusIn`).
+    ///
+    /// A failure keeps the map in use: a missing daemon must not change how keys behave.
+    pub fn reload_keymap(&mut self) {
+        if let Some(keymap) = self.backend.keymap() {
+            self.keymap = keymap;
+        }
+    }
+
     /// Handles one already-translated key press.
     pub fn process_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.enabled || key.modifiers.has_command() {
+        if !self.enabled {
+            return false;
+        }
+        // Mode keys are resolved before the `has_command` guard: a user who binds `Ctrl+Space`
+        // must get it even though every other Ctrl combination belongs to the application.
+        if let Some(action) = self.mode_action(key) {
+            return self.apply_mode_action(action);
+        }
+        if key.modifiers.has_command() {
             return false;
         }
         let Some(session) = self.ensure_session() else {
@@ -139,6 +179,41 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
         let handled = update.handled;
         self.apply(update);
         handled
+    }
+
+    /// The mode action bound to `key`, if any.
+    fn mode_action(&self, key: &KeyEvent) -> Option<Action> {
+        let name = KeyName::from_key_code(&key.code)?;
+        let ctx = Ctx {
+            open: self.mode.is_composing(),
+            composing: self.preedit_visible,
+        };
+        match self.keymap.resolve(name, key.modifiers, ctx) {
+            Resolution::Consume(action) => Some(action),
+            Resolution::Pass => None,
+        }
+    }
+
+    /// Switches the daemon (and the engine) to the mode `action` asks for.
+    ///
+    /// The daemon commits a pending composition itself, so a mode key pressed mid-composition
+    /// commits instead of dropping the preedit.
+    fn apply_mode_action(&mut self, action: Action) -> bool {
+        let target = match action {
+            Action::ToggleOpen => self.mode.toggled(),
+            Action::ToAlphanumeric => InputMode::Alphanumeric,
+            Action::ToHiragana | Action::ToHiraganaOnly => InputMode::Hiragana,
+        };
+        let Some(session) = self.ensure_session() else {
+            return false;
+        };
+        let Some(update) = self.backend.set_input_mode(session, target) else {
+            self.fail();
+            return false;
+        };
+        self.mode = update.mode.unwrap_or(target);
+        self.apply(update);
+        true
     }
 
     /// Fires the live-conversion timer `generation`.
@@ -204,6 +279,9 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
     /// Handles `FocusIn`.
     pub fn focus_in(&mut self) {
         self.clear_surrounding_text();
+        // The window the user just switched to is also the natural moment to pick up a keymap the
+        // settings app changed; doing it here keeps every key press free of extra IPC.
+        self.reload_keymap();
     }
 
     /// Handles `FocusOut`.
@@ -347,6 +425,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockBackend {
         keys: Vec<KeyEvent>,
+        modes: Vec<InputMode>,
+        keymap: Option<Keymap>,
         updates: VecDeque<Option<UiUpdate>>,
         live_updates: VecDeque<Option<UiUpdate>>,
         selected: Vec<usize>,
@@ -421,6 +501,83 @@ mod tests {
             self.resets += 1;
             Some(UiUpdate::passthrough().live_after(None))
         }
+
+        fn set_input_mode(
+            &mut self,
+            _session: SessionId,
+            mode: InputMode,
+        ) -> Option<UiUpdate> {
+            self.modes.push(mode);
+            Some(UiUpdate::passthrough().handled(true).mode(mode))
+        }
+
+        fn keymap(&mut self) -> Option<Keymap> {
+            self.keymap.clone()
+        }
+    }
+
+    #[test]
+    fn a_bound_mode_key_switches_the_daemon_and_reports_the_mode() {
+        use nayuta_proto::keymap::{Binding, Chord};
+        use nayuta_proto::Modifiers;
+
+        let mut engine = handler(MockBackend::default());
+        // Ctrl+Space is unbound by default: it belongs to the application.
+        let ctrl_space = KeyEvent {
+            code: KeyCode::Space,
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        };
+        assert!(!engine.process_key(&ctrl_space));
+        assert!(engine.backend.modes.is_empty());
+
+        // Bound explicitly, the same chord is the IME's.
+        let mut keymap = Keymap::default();
+        keymap.bindings.insert(
+            0,
+            Binding {
+                chord: Chord::ctrl(KeyName::Space),
+                action: Action::ToggleOpen,
+            },
+        );
+        engine.set_keymap(keymap);
+        assert!(engine.process_key(&ctrl_space));
+        assert_eq!(engine.backend.modes, vec![InputMode::Alphanumeric]);
+        assert_eq!(engine.input_mode(), InputMode::Alphanumeric);
+
+        // A second press toggles back, and the mode keys keep working in direct input
+        // (otherwise 英数 would be a one-way door).
+        assert!(engine.process_key(&ctrl_space));
+        assert_eq!(engine.backend.modes.last(), Some(&InputMode::Hiragana));
+    }
+
+    #[test]
+    fn half_width_full_width_key_toggles_and_keeps_its_default_action() {
+        let mut engine = handler(MockBackend::default());
+        let key = KeyEvent::plain(KeyCode::HiraganaKatakana);
+        assert!(engine.process_key(&key));
+        assert_eq!(engine.backend.modes, vec![InputMode::Alphanumeric]);
+        assert!(engine.process_key(&key));
+        assert_eq!(engine.backend.modes.last(), Some(&InputMode::Hiragana));
+    }
+
+    #[test]
+    fn eisu_closes_and_henkan_opens_by_direction() {
+        let mut engine = handler(MockBackend::default());
+        assert!(engine.process_key(&KeyEvent::plain(KeyCode::Eisu)));
+        assert_eq!(engine.backend.modes, vec![InputMode::Alphanumeric]);
+        // かな is not a default binding; 無変換/変換 stay with the daemon key handling.
+        assert!(engine.process_key(&KeyEvent::plain(KeyCode::HiraganaKatakana)));
+        assert_eq!(engine.backend.modes.last(), Some(&InputMode::Hiragana));
+    }
+
+    #[test]
+    fn mode_keys_are_not_sent_to_the_daemon_as_typing() {
+        let mut engine = handler(MockBackend::default());
+        assert!(engine.process_key(&KeyEvent::plain(KeyCode::HiraganaKatakana)));
+        assert!(engine.backend.keys.is_empty(), "mode keys are not keystrokes");
     }
 
     fn handler(backend: MockBackend) -> EngineHandler<MockBackend, RecordingSink> {
