@@ -28,7 +28,7 @@ curl -fLO "https://github.com/mineral232323/nayuta-desktop/releases/download/$ta
 sudo apt install "./nayuta_${ver}_amd64.deb"
 ```
 
-インストール後は fcitx5 を再起動 (`fcitx5-remote -r`) し、`fcitx5-configtool` で「Nayuta」を追加して
+インストール後は fcitx5 を再起動 (`fcitx5 -dr`) し、`fcitx5-configtool` で「Nayuta」を追加して
 ください（IBus の場合は `ibus-daemon -drx` 後に `ibus-setup`）。詳細・トラブルシューティングは
 [Linux インストールガイド](docs/INSTALL_LINUX.md) を参照してください。
 

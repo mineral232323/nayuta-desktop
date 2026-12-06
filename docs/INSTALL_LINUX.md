@@ -94,11 +94,11 @@ sudo apt install "./nayuta_${ver}_amd64.deb"
 ### fcitx5
 
 ```bash
-fcitx5-remote -r        # fcitx5 を再起動（設定を読み直させる）
+fcitx5 -dr              # fcitx5 を再起動（アドオンと設定を読み直させる）
 fcitx5-configtool       # 「入力メソッド」→ 追加 → Nayuta
 ```
 
-`fcitx5-remote -r` の代わりにログアウト → ログインでも構いません。入力メソッドの一覧に Nayuta が
+`fcitx5 -dr` の代わりにログアウト → ログインでも構いません。入力メソッドの一覧に Nayuta が
 現れない場合は、fcitx5 がアドオンを認識できていません。`fcitx5-diagnose` の "Addons" セクションを
 確認してください。
 
@@ -154,7 +154,7 @@ share/applications/nayuta-settings.desktop
 ## トラブルシューティング
 
 **入力メソッド一覧に Nayuta が出ない**
-`fcitx5-remote -r` で fcitx5 を再起動してください。古い手動インストール
+`fcitx5 -dr` で fcitx5 を再起動してください。古い手動インストール
 (`/usr/lib/fcitx5/nayuta.so`, `/usr/share/fcitx5/addon/nayuta.conf`) が残っていると衝突します。
 `install.sh` はこれらを検出して警告を出します。
 
