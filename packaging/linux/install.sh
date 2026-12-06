@@ -269,6 +269,15 @@ log "installing dictionary and model assets"
 [ -f "$BUNDLE/share/nayuta/assets/dict/lexicon.ndict" ] ||
   die "bundle is missing share/nayuta/assets/dict/lexicon.ndict"
 run mkdir -p "$DATA_DIR"
+# A development setup often leaves assets/ as a symlink into a source tree. Copying into it would
+# either fail cryptically or write into that tree, so replace the link instead of following it.
+if [ -L "$DATA_DIR/assets" ]; then
+  log "replacing the existing assets symlink"
+  run rm -f "$DATA_DIR/assets"
+elif [ -e "$DATA_DIR/assets" ] && [ -n "$(ls -A "$DATA_DIR/assets" 2>/dev/null)" ]; then
+  log "replacing the existing assets directory"
+  run rm -rf "$DATA_DIR/assets"
+fi
 run cp -R "$BUNDLE/share/nayuta/assets" "$DATA_DIR/"
 # The daemon mmaps the dictionary read-only.
 run chmod -R u+rwX,go+rX,go-w "$DATA_DIR/assets"
