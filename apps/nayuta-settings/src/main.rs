@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use nayuta_client::{ClientConfig, NayutaClient};
+use nayuta_proto::keymap::{Chord, Keymap};
 use nayuta_proto::{default_config_path, default_endpoint, EngineStatus, NayutaConfig, Response};
 use serde::Serialize;
 
@@ -92,6 +93,23 @@ fn save_config_offline(path: &Path, config: &NayutaConfig) -> io::Result<()> {
     std::fs::write(&tmp, content)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Chords in `keymap` that a text service must not claim.
+///
+/// Returns the chords themselves rather than display strings so the GUI can match them against its
+/// own rows structurally, without depending on how either side formats a key name. The daemon drops
+/// these in `NayutaConfig::sanitized`, so the GUI asks first and warns the user instead of letting
+/// a binding disappear silently after saving.
+#[tauri::command]
+fn keymap_conflicts(keymap: Keymap) -> Vec<Chord> {
+    keymap.conflicts()
+}
+
+/// The built-in mode-switch bindings, for the 「既定に戻す」 button.
+#[tauri::command]
+fn default_keymap() -> Keymap {
+    Keymap::default()
 }
 
 fn map_entries(entries: Vec<(String, String)>) -> Vec<DictEntry> {
@@ -286,6 +304,8 @@ fn main() {
             save_english_words,
             reset_learning,
             restart_daemon,
+            keymap_conflicts,
+            default_keymap,
         ])
         .run(tauri::generate_context!())
         .expect("error while running nayuta-settings");
