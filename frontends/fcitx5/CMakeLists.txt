@@ -25,6 +25,35 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(Fcitx5Core REQUIRED IMPORTED_TARGET Fcitx5Core)
 find_package(Threads REQUIRED)
 
+# The addon uses a few APIs that arrived in later 5.1.x releases (CandidateWord::setComment in
+# 5.1.9, FCITX_ADDON_FACTORY_V2 in 5.1.12). fcitx5 exports no version header, so derive a compile
+# time gate from pkg-config and let the source pick the oldest-compatible code path.
+set(FCITX5_CORE_VERSION "${Fcitx5Core_VERSION}")
+if(NOT FCITX5_CORE_VERSION)
+  pkg_get_variable(FCITX5_CORE_VERSION Fcitx5Core modversion)
+endif()
+if(NOT FCITX5_CORE_VERSION)
+  message(FATAL_ERROR "cannot determine the fcitx5 version (pkg-config --modversion Fcitx5Core)")
+endif()
+message(STATUS "Building against fcitx5 ${FCITX5_CORE_VERSION}")
+
+string(REPLACE "." ";" _fcitx5_version_parts "${FCITX5_CORE_VERSION}")
+list(LENGTH _fcitx5_version_parts _fcitx5_version_count)
+list(GET _fcitx5_version_parts 0 FCITX5_VERSION_MAJOR)
+set(FCITX5_VERSION_MINOR 0)
+set(FCITX5_VERSION_PATCH 0)
+if(_fcitx5_version_count GREATER 1)
+  list(GET _fcitx5_version_parts 1 FCITX5_VERSION_MINOR)
+endif()
+if(_fcitx5_version_count GREATER 2)
+  list(GET _fcitx5_version_parts 2 _fcitx5_version_patch_raw)
+  # Strip anything after the digits, as in "5.1.10-beta" or a distributor suffix.
+  string(REGEX REPLACE "[^0-9].*$" "" FCITX5_VERSION_PATCH "${_fcitx5_version_patch_raw}")
+  if(NOT FCITX5_VERSION_PATCH MATCHES "^[0-9]+$")
+    set(FCITX5_VERSION_PATCH 0)
+  endif()
+endif()
+
 set(NAYUTA_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(NAYUTA_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../target")
 set(NAYUTA_FFI_INCLUDE_DIR
@@ -56,6 +85,11 @@ endif()
 add_library(nayuta MODULE src/nayuta_fcitx5.cpp)
 
 target_include_directories(nayuta PRIVATE "${NAYUTA_FFI_INCLUDE_DIR}")
+target_compile_definitions(nayuta PRIVATE
+  FCITX5_VERSION_MAJOR=${FCITX5_VERSION_MAJOR}
+  FCITX5_VERSION_MINOR=${FCITX5_VERSION_MINOR}
+  FCITX5_VERSION_PATCH=${FCITX5_VERSION_PATCH}
+)
 target_link_libraries(nayuta PRIVATE
   PkgConfig::Fcitx5Core
   "${NAYUTA_FFI_LIB}"

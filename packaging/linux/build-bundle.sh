@@ -129,15 +129,17 @@ cmake -S frontends/fcitx5 -B "$FCITX5_BUILD_DIR" \
   >/dev/null
 cmake --build "$FCITX5_BUILD_DIR" -j"$(nproc)" >/dev/null
 
-ADDON_SO="$(find "$FCITX5_BUILD_DIR" -name 'nayuta.so' -type f | head -n1)"
+ADDON_SO="$(find "$FCITX5_BUILD_DIR" -name "nayuta.so" -type f | head -n1)"
 [ -n "$ADDON_SO" ] || die "the fcitx5 build produced no nayuta.so"
 install -m 0755 "$ADDON_SO" "$OUT_DIR/lib/fcitx5/nayuta.so"
 
+# fcitx5 5.1.12+ also looks for fcitx_addon_factory_instance_<addon>; older 5.1.x only resolve the
+# plain entry point, so either one is a valid factory export.
 if nm -D --defined-only "$OUT_DIR/lib/fcitx5/nayuta.so" 2>/dev/null |
-  grep -q "fcitx_addon_factory_instance_nayuta"; then
-  log "addon exports fcitx_addon_factory_instance_nayuta"
+  grep -qE "fcitx_addon_factory_instance(_nayuta)?$"; then
+  log "addon exports the fcitx5 addon factory"
 else
-  die "$ADDON_SO does not export fcitx_addon_factory_instance_nayuta"
+  die "$ADDON_SO exports no fcitx_addon_factory_instance entry point"
 fi
 # A dangling nayuta_client_* symbol means the FFI static library was not linked in, which only
 # fails at runtime when the addon is loaded.

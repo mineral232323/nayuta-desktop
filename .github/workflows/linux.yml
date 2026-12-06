@@ -243,7 +243,7 @@ jobs:
 
           # The installed addon resolves its libraries and exports the fcitx5 factory entry point.
           nm -D --defined-only /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so |
-            grep -q fcitx_addon_factory_instance_nayuta
+            grep -qE "fcitx_addon_factory_instance(_nayuta)?$"
           if ldd /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so | grep -q "not found"; then
             ldd /usr/lib/x86_64-linux-gnu/fcitx5/nayuta.so
             exit 1

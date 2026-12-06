@@ -41,6 +41,26 @@
 
 #include "nayuta_client.h"
 
+// Version gate for the fcitx5 API surface this addon uses. fcitx5 ships no public version header,
+// so CMake derives these from `pkg-config --modversion Fcitx5Core`. Without them the oldest
+// supported API is assumed, which compiles against every 5.1.x.
+#ifndef FCITX5_VERSION_MAJOR
+#define FCITX5_VERSION_MAJOR 5
+#endif
+#ifndef FCITX5_VERSION_MINOR
+#define FCITX5_VERSION_MINOR 1
+#endif
+#ifndef FCITX5_VERSION_PATCH
+#define FCITX5_VERSION_PATCH 0
+#endif
+
+#define FCITX5_AT_LEAST(major, minor, patch)                                   \
+  (FCITX5_VERSION_MAJOR != (major)                                             \
+       ? FCITX5_VERSION_MAJOR > (major)                                        \
+       : FCITX5_VERSION_MINOR != (minor)                                       \
+             ? FCITX5_VERSION_MINOR > (minor)                                  \
+             : FCITX5_VERSION_PATCH >= (patch))
+
 namespace {
 
 /// Characters of already-confirmed text sent as surrounding context (`docs/PROTOCOL.md` §2).
@@ -320,9 +340,15 @@ public:
                       std::uint32_t index, NayutaEngine *engine)
       : fcitx::CandidateWord(std::move(text)), index_(index), engine_(engine) {
     if (!annotation.empty()) {
-      setComment(fcitx::Text(std::move(annotation)));
+      setAnnotation(fcitx::Text(std::move(annotation)));
     }
   }
+
+private:
+  // CandidateWord only grew a comment/annotation slot in fcitx5 5.1.9. On older 5.1.x the
+  // annotation is dropped rather than failing to compile: the candidate itself, which is what the
+  // user selects, is unaffected.
+  void setAnnotation(fcitx::Text text);
 
   void select(fcitx::InputContext *inputContext) const override;
 
@@ -370,6 +396,14 @@ private:
   fcitx::ICUUID liveUuid_{};
   std::uint64_t liveGeneration_ = 0;
 };
+
+void NayutaCandidateWord::setAnnotation(fcitx::Text text) {
+#if FCITX5_AT_LEAST(5, 1, 9)
+  setComment(std::move(text));
+#else
+  (void)text;
+#endif
+}
 
 void NayutaCandidateWord::select(fcitx::InputContext *inputContext) const {
   if (engine_ != nullptr) {
@@ -687,4 +721,11 @@ public:
 
 } // namespace
 
-FCITX_ADDON_FACTORY_V2(nayuta, NayutaEngineFactory)
+// fcitx5 5.1.12 introduced the per-addon export name (fcitx_addon_factory_instance_<addon>) and
+// still falls back to the plain entry point; older 5.1.x only resolve the plain one, so export
+// both where the macro exists. That keeps one binary loadable by 5.1.7 through current fcitx5.
+#if FCITX5_AT_LEAST(5, 1, 12)
+FCITX_ADDON_FACTORY_V2_BACKWARDS(nayuta, NayutaEngineFactory)
+#else
+FCITX_ADDON_FACTORY(NayutaEngineFactory)
+#endif

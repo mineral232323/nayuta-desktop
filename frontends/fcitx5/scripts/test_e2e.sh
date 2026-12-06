@@ -157,10 +157,10 @@ fi
 ok "module: ${ADDON_SO#$ROOT/}"
 
 if ! nm -D --defined-only "$ADDON_SO" 2>/dev/null |
-  grep -q "fcitx_addon_factory_instance_nayuta"; then
-  die "$ADDON_SO does not export fcitx_addon_factory_instance_nayuta"
+  grep -qE "fcitx_addon_factory_instance(_nayuta)?$"; then
+  die "$ADDON_SO exports no fcitx_addon_factory_instance entry point"
 fi
-ok "symbol: fcitx_addon_factory_instance_nayuta"
+ok "symbol: fcitx_addon_factory_instance factory entry point"
 
 if nm -D -u "$ADDON_SO" 2>/dev/null | grep -q "nayuta_client_new"; then
   die "the FFI library is not linked statically into $ADDON_SO"
