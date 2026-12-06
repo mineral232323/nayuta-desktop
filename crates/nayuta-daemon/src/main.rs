@@ -1,5 +1,8 @@
 //! `nayuta-daemon`: the resident conversion daemon.
 
+// Hide the console window on Windows release builds when launched at login or by the installer.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
