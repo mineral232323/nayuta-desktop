@@ -1,0 +1,20 @@
+[package]
+name = "nayuta-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform release check, SHA-256 verification, and update helper for Nayuta IME"
+
+[dependencies]
+nayuta-proto = { path = "../nayuta-proto" }
+nayuta-client = { path = "../nayuta-client" }
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

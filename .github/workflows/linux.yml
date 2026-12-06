@@ -70,6 +70,7 @@ jobs:
           --package nayuta-client
           --package nayuta-client-ffi
           --package nayuta-cli
+          --package nayuta-updater
           --package nayuta-ibus
 
       - name: Clippy (all targets)
@@ -304,7 +305,7 @@ jobs:
           cargo build -p nayuta-daemon
           bash frontends/fcitx5/scripts/test_e2e.sh --build
 
-      - name: Check the tarball
+      - name: Check the tarball and generate SHA256SUMS
         run: |
           set -euo pipefail
           # build-bundle.sh writes the archive that the curl one-liner downloads. List it once:
@@ -319,6 +320,8 @@ jobs:
             nayuta-linux-x64/share/nayuta/assets/dict/lexicon.ndict; do
             grep -qx "$path" "$RUNNER_TEMP/tarball.txt" || { echo "the tarball lacks $path" >&2; exit 1; }
           done
+          (cd dist && sha256sum nayuta-linux-x64.tar.gz nayuta_*_amd64.deb > SHA256SUMS-linux.txt)
+          cat dist/SHA256SUMS-linux.txt
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -327,6 +330,7 @@ jobs:
           path: |
             dist/nayuta-linux-x64.tar.gz
             dist/nayuta_*_amd64.deb
+            dist/SHA256SUMS-linux.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -346,4 +350,4 @@ jobs:
               gh release create "$tag" --title "$tag" --generate-notes
             fi
           fi
-          gh release upload "$tag" dist/nayuta-linux-x64.tar.gz dist/nayuta_*_amd64.deb --clobber
+          gh release upload "$tag" dist/nayuta-linux-x64.tar.gz dist/nayuta_*_amd64.deb dist/SHA256SUMS-linux.txt --clobber

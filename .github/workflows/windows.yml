@@ -58,6 +58,7 @@ jobs:
           --package nayuta-client
           --package nayuta-client-ffi
           --package nayuta-cli
+          --package nayuta-updater
           --package nayuta-tsf
 
       - name: Clippy (all targets)
@@ -69,6 +70,8 @@ jobs:
           -- -D warnings
 
       - name: Build release binaries
+        env:
+          NAYUTA_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
         run: >
           cargo build --release
           --package nayuta-daemon
@@ -111,6 +114,8 @@ jobs:
           }
 
       - name: Build nayuta-settings
+        env:
+          NAYUTA_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
         run: cargo build --release --manifest-path apps\nayuta-settings\Cargo.toml
 
       - name: Fetch onnxruntime.dll (win-x64)
@@ -245,18 +250,30 @@ jobs:
           }
           if (-not (Test-Path -LiteralPath $iscc)) { throw 'ISCC.exe not found after installation' }
           Write-Host "Using $iscc"
-          & $iscc 'frontends\windows\installer\nayuta.iss'
+          $rawVer = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' -replace '^v', '' } else { '0.0.0-dev' }
+          $coreVer = ($rawVer -split '-')[0]
+          $numVer = if ($coreVer -match '^\d+\.\d+\.\d+$') { "$coreVer.0" } else { '0.0.0.0' }
+          & $iscc "/DAppVersion=$rawVer" "/DAppNumericVersion=$numVer" 'frontends\windows\installer\nayuta.iss'
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
           if (-not (Test-Path -LiteralPath 'dist\NayutaSetup-x64.exe')) {
             throw 'dist\NayutaSetup-x64.exe was not produced'
           }
           Get-Item -LiteralPath 'dist\NayutaSetup-x64.exe' | Select-Object Name, Length | Format-Table -AutoSize
 
+          $checksumLines = foreach ($file in @('NayutaSetup-x64.exe', 'nayuta-windows-x64.zip')) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path 'dist' $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Get-Location) 'dist\SHA256SUMS-windows.txt'), $checksumLines)
+          Get-Content -LiteralPath 'dist\SHA256SUMS-windows.txt'
+
       - name: Upload the installer
         uses: actions/upload-artifact@v4
         with:
           name: NayutaSetup-x64
-          path: dist/NayutaSetup-x64.exe
+          path: |
+            dist/NayutaSetup-x64.exe
+            dist/SHA256SUMS-windows.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -280,5 +297,5 @@ jobs:
             }
             if ($LASTEXITCODE -ne 0) { throw "gh release create $tag failed" }
           }
-          gh release upload $tag 'dist\NayutaSetup-x64.exe' 'dist\nayuta-windows-x64.zip' --clobber
+          gh release upload $tag 'dist\NayutaSetup-x64.exe' 'dist\nayuta-windows-x64.zip' 'dist\SHA256SUMS-windows.txt' --clobber
           if ($LASTEXITCODE -ne 0) { throw "gh release upload $tag failed" }

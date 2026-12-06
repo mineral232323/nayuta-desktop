@@ -79,6 +79,25 @@
     <main class="content">
       <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
+      <section class="update-banner" id="update-banner" aria-live="polite" hidden>
+        <div class="update-banner-head">
+          <div>
+            <strong class="update-banner-title" id="update-banner-title">新しいバージョンが利用可能です</strong>
+            <p class="update-banner-sub" id="update-banner-sub"></p>
+          </div>
+          <button type="button" class="btn btn-ghost" id="btn-update-dismiss">閉じる</button>
+        </div>
+        <pre class="update-notes" id="update-banner-notes" hidden></pre>
+        <div class="update-command-box" id="update-command-box" hidden>
+          <code class="mono" id="update-command-text"></code>
+          <button type="button" class="btn btn-secondary" id="btn-update-copy-cmd">コピー</button>
+        </div>
+        <div class="update-banner-actions">
+          <button type="button" class="btn btn-primary" id="btn-update-now">今すぐ更新</button>
+          <button type="button" class="btn btn-secondary" id="btn-update-open">リリースページ</button>
+        </div>
+      </section>
+
       <!-- Tab 1: Conversion & Learning -->
       <section class="panel is-active" id="panel-conversion" role="tabpanel">
         <header class="panel-header">
@@ -110,6 +129,28 @@
                 <span>ms</span>
               </div>
             </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-ambiguous-focus" class="setting-title">変換時に曖昧な語へ自動でフォーカス</label>
+              <p class="setting-help"><kbd>Space</kbd> などで変換に入ったとき、誤変換の可能性がある文節を最初に選んで候補を表示します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-ambiguous-focus" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row" id="row-live-ambiguous-candidates">
+            <div class="setting-copy">
+              <label for="opt-live-ambiguous-candidates" class="setting-title">ライブ変換時に曖昧な語の候補を自動表示</label>
+              <p class="setting-help">ライブ変換の結果に曖昧な文節があるとき、変換キーを押さなくてもその文節の候補ウィンドウを自動で開きます。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-live-ambiguous-candidates" />
+              <span class="switch-track"></span>
+            </label>
           </div>
         </div>
 
@@ -410,6 +451,10 @@
         <div class="card">
           <dl class="meta-list">
             <div class="meta-row">
+              <dt>バージョン</dt>
+              <dd class="mono" id="st-version">-</dd>
+            </div>
+            <div class="meta-row">
               <dt>デーモン PID</dt>
               <dd class="mono" id="st-pid">-</dd>
             </div>
@@ -426,6 +471,38 @@
               <dd class="mono" id="st-dict-entries">-</dd>
             </div>
           </dl>
+        </div>
+
+        <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-auto-update-check" class="setting-title">起動時にアップデートを自動確認</label>
+              <p class="setting-help">設定画面を開いたときに GitHub Releases から新しいバージョンを確認します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-auto-update-check" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-include-prereleases" class="setting-title">プレリリース版も含める</label>
+              <p class="setting-help"><code class="mono">-pre</code> が付くテスト版リリースも更新対象にします。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-include-prereleases" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title">アップデート確認</span>
+              <p class="setting-help" id="update-status-text">未確認</p>
+            </div>
+            <button type="button" class="btn btn-secondary" id="btn-check-updates">今すぐ確認</button>
+          </div>
         </div>
 
         <div class="status-actions">

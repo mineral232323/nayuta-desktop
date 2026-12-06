@@ -16,7 +16,7 @@ use nayuta_session::{AUTO_ENGLISH_ENV, LIVE_DELAY_ENV};
 #[derive(Debug, Parser)]
 #[command(
     name = "nayuta-daemon",
-    version,
+    version = nayuta_proto::VERSION,
     about = "Nayuta kana-kanji conversion daemon",
     long_about = "Resident conversion engine serving nayuta-client over a Unix domain socket \
                   (Linux/macOS) or a named pipe (Windows). Keys, candidates and live conversion \

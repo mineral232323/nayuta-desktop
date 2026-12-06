@@ -8,12 +8,13 @@ use clap::{Parser, Subcommand};
 use nayuta_client::{ClientConfig, NayutaClient};
 use nayuta_engine::{open_engine, Converter, NayutaEngine, Segment};
 use nayuta_proto::{default_config_path, AutoEnglishConfig, EngineStatus, Response};
+use nayuta_updater::{apply_update, check_for_updates, UpdaterConfig};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "nayuta-cli",
-    version,
+    version = nayuta_proto::VERSION,
     about = "Nayuta kana-kanji conversion engine CLI",
     long_about = "Converts hiragana readings with the Nayuta engine (mmap dictionary + bigram beam \
                   search + ONNX reranking + online learning)."
@@ -104,6 +105,21 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Check GitHub Releases for a newer version and optionally install it.
+    Update {
+        /// Check for updates without downloading or installing anything (default when `--apply` is unset).
+        #[arg(long)]
+        check: bool,
+        /// Download, verify SHA-256, and apply the latest release for this install type.
+        #[arg(long)]
+        apply: bool,
+        /// Override whether GitHub pre-releases are considered (`true` or `false`).
+        #[arg(long)]
+        prerelease: Option<bool>,
+        /// Emit JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Batch-convert a JSONL/plain-text input and report p50/p95 latency.
     Parity {
         /// Input file: JSONL `{"reading": "...", "context": "..."}` or one reading per line.
@@ -154,7 +170,9 @@ enum ConfigAction {
     /// Update one configuration key and persist to `config.toml`.
     Set {
         /// Key (`live_conversion`, `live_conversion_ms`, `shift_latin`, `auto_english`,
-        /// `auto_return_to_japanese`, `online_learning`, `intra_threads`).
+        /// `auto_return_to_japanese`, `online_learning`, `ambiguous_focus`,
+        /// `live_ambiguous_candidates`, `auto_update_check`, `include_prereleases`,
+        /// `intra_threads`).
         key: String,
         /// New value.
         value: String,
@@ -555,14 +573,18 @@ fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), Strin
                     serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?
                 );
             } else {
-                println!("config_path:             {}", default_config_path().display());
-                println!("live_conversion:         {}", cfg.live_conversion);
-                println!("live_conversion_ms:      {}", cfg.live_conversion_ms);
-                println!("shift_latin:             {}", cfg.shift_latin);
-                println!("auto_english:            {}", cfg.auto_english.as_str());
-                println!("auto_return_to_japanese: {}", cfg.auto_return_to_japanese);
-                println!("online_learning:         {}", cfg.online_learning);
-                println!("intra_threads:           {}", cfg.intra_threads);
+                println!("config_path:               {}", default_config_path().display());
+                println!("live_conversion:           {}", cfg.live_conversion);
+                println!("live_conversion_ms:        {}", cfg.live_conversion_ms);
+                println!("shift_latin:               {}", cfg.shift_latin);
+                println!("auto_english:              {}", cfg.auto_english.as_str());
+                println!("auto_return_to_japanese:   {}", cfg.auto_return_to_japanese);
+                println!("online_learning:           {}", cfg.online_learning);
+                println!("ambiguous_focus:           {}", cfg.ambiguous_focus);
+                println!("live_ambiguous_candidates: {}", cfg.live_ambiguous_candidates);
+                println!("auto_update_check:         {}", cfg.auto_update_check);
+                println!("include_prereleases:       {}", cfg.include_prereleases);
+                println!("intra_threads:             {}", cfg.intra_threads);
             }
             Ok(())
         }
@@ -585,6 +607,10 @@ fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), Strin
                 }
                 "auto_return_to_japanese" => cfg.auto_return_to_japanese = parse_bool(&value)?,
                 "online_learning" => cfg.online_learning = parse_bool(&value)?,
+                "ambiguous_focus" => cfg.ambiguous_focus = parse_bool(&value)?,
+                "live_ambiguous_candidates" => cfg.live_ambiguous_candidates = parse_bool(&value)?,
+                "auto_update_check" => cfg.auto_update_check = parse_bool(&value)?,
+                "include_prereleases" => cfg.include_prereleases = parse_bool(&value)?,
                 "intra_threads" => {
                     cfg.intra_threads = value
                         .trim()
@@ -609,6 +635,64 @@ fn cmd_reset_learning(socket: Option<PathBuf>) -> Result<(), String> {
     let mut client = daemon_client(socket)?;
     client.reset_learning().map_err(|e| e.to_string())?;
     println!("online learning weights reset");
+    Ok(())
+}
+
+fn cmd_update(
+    check_only: bool,
+    apply: bool,
+    prerelease: Option<bool>,
+    json: bool,
+) -> Result<(), String> {
+    let include_prereleases = prerelease.unwrap_or_else(|| {
+        let cfg_path = default_config_path();
+        std::fs::read_to_string(cfg_path)
+            .ok()
+            .and_then(|s| toml::from_str::<nayuta_proto::NayutaConfig>(&s).ok())
+            .map(|c| c.include_prereleases)
+            .unwrap_or(true)
+    });
+    let cfg = UpdaterConfig::from_env(include_prereleases);
+    let check = check_for_updates(&cfg).map_err(|e| e.to_string())?;
+
+    if !apply || check_only {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&check).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        println!("current version: {}", check.current_version);
+        println!("install kind:    {:?}", check.install_kind);
+        match &check.latest {
+            Some(rel) => {
+                println!("latest release:  {} ({})", rel.tag_name, rel.html_url);
+                println!("update available: {}", check.update_available);
+                if let Some(asset) = &check.recommended_asset {
+                    println!("asset:           {}", asset.name);
+                }
+                if check.update_available {
+                    println!("run `nayuta-cli update --apply` to download and install.");
+                }
+            }
+            None => println!("latest release:  none found"),
+        }
+        return Ok(());
+    }
+
+    let outcome = apply_update(&check, false).map_err(|e| e.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!("{}", outcome.message);
+    if let Some(hint) = outcome.command_hint {
+        println!("next: {hint}");
+    }
     Ok(())
 }
 
@@ -648,6 +732,12 @@ fn main() {
         Command::UserDict { action, socket } => cmd_user_dict(action, socket),
         Command::Config { action, socket } => cmd_config(action, socket),
         Command::ResetLearning { socket } => cmd_reset_learning(socket),
+        Command::Update {
+            check,
+            apply,
+            prerelease,
+            json,
+        } => cmd_update(check, apply, prerelease, json),
         Command::Parity {
             input,
             assets,
