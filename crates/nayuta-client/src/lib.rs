@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use interprocess::local_socket::{ConnectOptions, Stream};
 use nayuta_proto::{
-    default_endpoint, read_frame, to_name, write_frame, EngineStatus, FrameError, KeyEvent,
-    NayutaConfig, Request, Response, SessionId, UiUpdate, PROTOCOL_VERSION,
+    default_endpoint, read_frame, to_name, write_frame, EngineStatus, FrameError, InputMode,
+    KeyEvent, NayutaConfig, Request, Response, SessionId, UiUpdate, PROTOCOL_VERSION,
 };
 
 /// Environment variable pointing at the daemon binary used by `auto_spawn`.
@@ -398,6 +398,15 @@ impl NayutaClient {
     /// `Reset`.
     pub fn reset(&mut self, session_id: SessionId) -> Result<UiUpdate, ClientError> {
         self.session_ui(&Request::Reset { session_id })
+    }
+
+    /// `SetInputMode`: switches the session between Japanese and direct input.
+    pub fn set_input_mode(
+        &mut self,
+        session_id: SessionId,
+        mode: InputMode,
+    ) -> Result<UiUpdate, ClientError> {
+        self.session_ui(&Request::SetInputMode { session_id, mode })
     }
 
     /// `UserDictAdd`; returns whether the entry was new.
