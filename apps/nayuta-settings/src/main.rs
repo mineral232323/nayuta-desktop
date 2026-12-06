@@ -447,19 +447,19 @@ fn exit_app(app: tauri::AppHandle) {
 
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
-    let mut exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // After an in-place Linux tarball/.deb update overwrites the running binary, `/proc/self/exe`
     // resolves with a trailing ` (deleted)` suffix; launch the updated on-disk path instead.
     #[cfg(unix)]
-    if !exe.exists() {
-        let raw = exe.to_string_lossy();
-        if let Some(clean) = raw.strip_suffix(" (deleted)") {
-            let candidate = std::path::PathBuf::from(clean);
-            if candidate.exists() {
-                exe = candidate;
-            }
-        }
-    }
+    let exe = if !exe.exists() {
+        exe.to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(std::path::PathBuf::from)
+            .filter(|candidate| candidate.exists())
+            .unwrap_or(exe)
+    } else {
+        exe
+    };
     std::process::Command::new(&exe)
         .spawn()
         .map_err(|e| format!("設定アプリを再起動できませんでした: {e}"))?;
