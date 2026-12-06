@@ -17,16 +17,24 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use windows::core::{implement, BSTR, Error, Interface, Ref, Result, GUID};
-use windows::Win32::Foundation::{E_INVALIDARG, POINT, RECT};
-use windows::Win32::Graphics::Gdi::HBITMAP;
-use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::core::{implement, w, BSTR, Error, Interface, PCWSTR, Ref, Result, GUID};
+use windows::Win32::Foundation::{COLORREF, E_INVALIDARG, POINT, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, GdiFlush, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_SEMIBOLD, HBITMAP,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON, SM_CYSMICON,
+};
 use windows::Win32::UI::TextServices::{
     ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemButton_Impl, ITfLangBarItemSink,
-    ITfLangBarItem_Impl, ITfMenu, ITfSource, ITfSource_Impl,
-    TF_LANGBARITEMINFO, TF_LBI_CLK_LEFT, TF_LBI_STATUS, TF_LBI_STATUS_BTN_TOGGLED,
-    TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_STYLE_TEXTCOLORICON, TF_LBI_TEXT,
-    TfLBIClick,
+    ITfLangBarItem_Impl, ITfMenu, ITfSource, ITfSource_Impl, TF_LANGBARITEMINFO, TF_LBI_CLK_LEFT,
+    TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_STATUS_BTN_TOGGLED, TF_LBI_STYLE_BTN_BUTTON,
+    TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TfLBIClick,
 };
 
 use crate::guids::CLSID_NAYUTA_TEXT_SERVICE;
@@ -103,14 +111,14 @@ impl LangBarItem {
     }
 }
 
-/// Notifies the advised language-bar sink that the item's text and toggle state changed.
+/// Notifies the advised language-bar sink that the item's icon, text, and toggle state changed.
 pub fn notify_update(sinks: Option<&SinkSlot>) {
     let Some(sinks) = sinks else {
         return;
     };
     let sink = sinks.borrow().clone();
     if let Some(sink) = sink {
-        if let Err(error) = unsafe { sink.OnUpdate(TF_LBI_TEXT | TF_LBI_STATUS) } {
+        if let Err(error) = unsafe { sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_STATUS) } {
             tracing::debug!(%error, "ITfLangBarItemSink::OnUpdate failed");
         }
     }
@@ -124,7 +132,7 @@ impl ITfLangBarItem_Impl for LangBarItem_Impl {
         let mut info = TF_LANGBARITEMINFO {
             clsidService: CLSID_NAYUTA_TEXT_SERVICE.to_windows(),
             guidItem: GUID_LBI_INPUTMODE,
-            dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY | TF_LBI_STYLE_TEXTCOLORICON,
+            dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY,
             ulSort: 0,
             szDescription: [0u16; 32],
         };
@@ -185,9 +193,11 @@ impl ITfLangBarItemButton_Impl for LangBarItem_Impl {
     }
 
     fn GetIcon(&self) -> Result<HICON> {
-        // The button is drawn from its text ("あ"/"A"); a nil icon means "no icon" rather than a
-        // failure, so TSF falls back to `GetText`.
-        Ok(HICON::default())
+        // Windows 10/11's taskbar input indicator ignores `GetText()` for the tray glyph and only
+        // paints the `HICON` returned here. Per TSF rules the caller destroys the returned handle,
+        // so every call creates a fresh icon.
+        let open = (self.actions.is_open)();
+        Ok(render_mode_icon(open).unwrap_or_default())
     }
 
     fn GetText(&self) -> Result<BSTR> {
@@ -197,6 +207,184 @@ impl ITfLangBarItemButton_Impl for LangBarItem_Impl {
             "A"
         }))
     }
+}
+
+/// Whether the Windows taskbar uses the light theme (`SystemUsesLightTheme == 1`).
+fn system_uses_light_theme() -> bool {
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && value != 0
+}
+
+/// Renders `"あ"` or `"A"` as a 32-bit premultiplied-alpha `HICON` for the taskbar indicator.
+fn render_mode_icon(open: bool) -> Option<HICON> {
+    let width = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let height = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative height creates a top-down DIB matching screen coordinates.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        return None;
+    }
+
+    let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    let color_bmp =
+        match unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) } {
+            Ok(bmp) if !bmp.is_invalid() && !bits_ptr.is_null() => bmp,
+            _ => {
+                unsafe {
+                    let _ = DeleteDC(dc);
+                }
+                return None;
+            }
+        };
+
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits_ptr.cast::<u32>(), pixel_count) };
+    pixels.fill(0);
+
+    let old_bmp = unsafe { SelectObject(dc, color_bmp.into()) };
+    let font_height = -((height * 9 / 10).max(12));
+    let font_face: PCWSTR = w!("Yu Gothic UI");
+    let font = unsafe {
+        CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            font_face,
+        )
+    };
+    let old_font = if !font.is_invalid() {
+        Some(unsafe { SelectObject(dc, font.into()) })
+    } else {
+        None
+    };
+
+    unsafe {
+        SetBkMode(dc, TRANSPARENT);
+        // Draw pure white on black so grayscale coverage becomes the alpha channel below.
+        SetTextColor(dc, COLORREF(0x00FF_FFFF));
+    }
+    let mut text = to_utf16(if open { "あ" } else { "A" });
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    unsafe {
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let _ = GdiFlush();
+    }
+
+    if let Some(prev) = old_font {
+        unsafe {
+            SelectObject(dc, prev);
+        }
+    }
+    if !font.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+    }
+    unsafe {
+        SelectObject(dc, old_bmp);
+        let _ = DeleteDC(dc);
+    }
+
+    let (fg_r, fg_g, fg_b): (u32, u32, u32) = if system_uses_light_theme() {
+        (0x1A, 0x1A, 0x1A)
+    } else {
+        (0xF5, 0xF5, 0xF5)
+    };
+    for px in pixels.iter_mut() {
+        let r = (*px >> 16) & 0xFF;
+        let g = (*px >> 8) & 0xFF;
+        let b = *px & 0xFF;
+        let alpha = (r + g + b) / 3;
+        if alpha == 0 {
+            *px = 0;
+        } else {
+            let out_r = (fg_r * alpha) / 255;
+            let out_g = (fg_g * alpha) / 255;
+            let out_b = (fg_b * alpha) / 255;
+            *px = (alpha << 24) | (out_r << 16) | (out_g << 8) | out_b;
+        }
+    }
+
+    // Word-aligned 1bpp zeroed mask so Windows uses the 32bpp alpha channel in `hbmColor`.
+    let mask_stride = (width as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0u8; mask_stride * height as usize];
+    let mask_bmp = unsafe {
+        CreateBitmap(
+            width,
+            height,
+            1,
+            1,
+            Some(mask_bits.as_ptr().cast::<core::ffi::c_void>()),
+        )
+    };
+    let icon = if !mask_bmp.is_invalid() {
+        let info = ICONINFO {
+            fIcon: TRUE,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        unsafe { CreateIconIndirect(&info) }.ok()
+    } else {
+        None
+    };
+
+    if !mask_bmp.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(mask_bmp.into());
+        }
+    }
+    unsafe {
+        let _ = DeleteObject(color_bmp.into());
+    }
+    icon
 }
 
 /// Adds one item to the TSF popup menu; no submenu is ever created.
