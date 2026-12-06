@@ -180,6 +180,11 @@ pub enum Request {
         surface: String,
     },
     UserDictList,
+    UserDictExport,
+    UserDictImport {
+        tsv: String,
+    },
+    UserDictClear,
     /// Switches the session's mode (半角/全角, 英数/かな, Win+Space …).
     ///
     /// Frontends call this for every mode-key press instead of only painting a label: while a
@@ -193,6 +198,10 @@ pub enum Request {
     GetConfig,
     SetConfig(NayutaConfig),
     ResetLearning,
+    LearningExport,
+    LearningImport {
+        json: String,
+    },
     EnglishWordsGet,
     EnglishWordsSet {
         content: String,
@@ -287,6 +296,8 @@ pub struct UiUpdate {
     pub commit_text: Option<String>,
     /// Empty clears the preedit.
     pub preedit: Vec<PreeditSpan>,
+    /// Optional character offset of the caret inside the flattened `preedit` (`None` = end of `Selected` span or end of preedit).
+    pub preedit_cursor: Option<usize>,
     /// Auxiliary message (e.g. "engine loading").
     pub aux_text: Option<String>,
     /// `Some` shows the candidate window.
@@ -305,6 +316,7 @@ impl UiUpdate {
             handled: false,
             commit_text: None,
             preedit: Vec::new(),
+            preedit_cursor: None,
             aux_text: None,
             candidates: None,
             live_convert_after_ms: None,
@@ -327,6 +339,12 @@ impl UiUpdate {
     /// Builder: set the preedit.
     pub fn preedit(mut self, preedit: Vec<PreeditSpan>) -> Self {
         self.preedit = preedit;
+        self
+    }
+
+    /// Builder: set the character caret position inside the flattened preedit.
+    pub fn preedit_cursor(mut self, cursor: Option<usize>) -> Self {
+        self.preedit_cursor = cursor;
         self
     }
 
@@ -375,6 +393,10 @@ pub enum Response {
     },
     Ui(UiUpdate),
     UserDictEntries(Vec<(String, String)>),
+    UserDictTsv(String),
+    ImportedCount(usize),
+    LearningJson(String),
+    LearningUpdates(u64),
     Ok,
     Error {
         message: String,

@@ -126,6 +126,8 @@ pub struct NayutaUiUpdate {
     pub aux_text: *const c_char,
     pub preedit: *const NayutaPreeditSpan,
     pub preedit_len: usize,
+    /// Character offset of the caret inside the flattened `preedit`, or `-1` when unspecified.
+    pub preedit_cursor: i32,
     pub candidates: *const NayutaCandidateItem,
     pub candidates_len: usize,
     pub candidate_cursor: usize,
@@ -301,6 +303,10 @@ fn boxed_update(update: UiUpdate) -> *mut NayutaUiUpdate {
         aux_text: owned_string(update.aux_text),
         preedit: preedit_ptr,
         preedit_len,
+        preedit_cursor: update
+            .preedit_cursor
+            .and_then(|pos| i32::try_from(pos).ok())
+            .unwrap_or(-1),
         candidates: candidates_ptr,
         candidates_len,
         candidate_cursor: cursor,
@@ -322,6 +328,7 @@ fn failed_update() -> *mut NayutaUiUpdate {
         aux_text: ptr::null(),
         preedit: ptr::null(),
         preedit_len: 0,
+        preedit_cursor: -1,
         candidates: ptr::null(),
         candidates_len: 0,
         candidate_cursor: 0,

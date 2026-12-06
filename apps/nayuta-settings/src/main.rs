@@ -252,6 +252,140 @@ fn reset_learning() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn user_dict_export() -> Result<String, String> {
+    let mut client = connect_daemon()?;
+    let tsv = client.user_dict_export().map_err(|e| e.to_string())?;
+    save_exported_file("nayuta-user-dict.tsv", &tsv)
+}
+
+#[tauri::command]
+fn user_dict_import(tsv: String) -> Result<(usize, Vec<DictEntry>), String> {
+    let mut client = connect_daemon()?;
+    let added = client.user_dict_import(&tsv).map_err(|e| e.to_string())?;
+    let list = client
+        .user_dict_list()
+        .map(map_entries)
+        .map_err(|e| e.to_string())?;
+    Ok((added, list))
+}
+
+#[tauri::command]
+fn user_dict_clear() -> Result<Vec<DictEntry>, String> {
+    let mut client = connect_daemon()?;
+    client.user_dict_clear().map_err(|e| e.to_string())?;
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+fn learning_export() -> Result<String, String> {
+    let mut client = connect_daemon()?;
+    let json = client.learning_export().map_err(|e| e.to_string())?;
+    save_exported_file("nayuta-online.json", &json)
+}
+
+#[tauri::command]
+fn learning_import(json: String) -> Result<u64, String> {
+    let mut client = connect_daemon()?;
+    client.learning_import(&json).map_err(|e| e.to_string())
+}
+
+fn save_exported_file(default_name: &str, content: &str) -> Result<String, String> {
+    let chosen = pick_save_path(default_name);
+    let path = match chosen {
+        Some(Some(p)) => p,
+        Some(None) => return Err("キャンセルしました".to_string()),
+        None => {
+            let base = dirs_download_or_home();
+            std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+            base.join(default_name)
+        }
+    };
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+/// Returns `Some(Some(path))` when a native save dialog chose a path, `Some(None)` if the user
+/// cancelled, or `None` when no native dialog helper is available.
+fn pick_save_path(default_name: &str) -> Option<Option<std::path::PathBuf>> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--filename",
+                default_name,
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Some((!text.is_empty()).then(|| std::path::PathBuf::from(text)));
+            }
+            if out.status.code() == Some(1) {
+                return Some(None);
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getsavefilename", default_name])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Some((!text.is_empty()).then(|| std::path::PathBuf::from(text)));
+            }
+            if out.status.code() == Some(1) {
+                return Some(None);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let escaped = default_name.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.SaveFileDialog; \
+             $d.FileName = '{escaped}'; \
+             if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.FileName }} else {{ exit 2 }}"
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                return Some((!text.is_empty()).then(|| std::path::PathBuf::from(text)));
+            }
+            if out.status.code() == Some(2) {
+                return Some(None);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = default_name;
+        None
+    }
+}
+
+fn dirs_download_or_home() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    #[cfg(not(target_os = "windows"))]
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = home.unwrap_or_else(|| std::path::PathBuf::from("."));
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() {
+        downloads
+    } else {
+        home
+    }
+}
+
+#[tauri::command]
 fn restart_daemon() -> Result<(), String> {
     if let Ok(mut client) = NayutaClient::connect(ClientConfig {
         client_name: "nayuta-settings".to_string(),
@@ -353,8 +487,13 @@ fn main() {
             save_config,
             user_dict_add,
             user_dict_remove,
+            user_dict_export,
+            user_dict_import,
+            user_dict_clear,
             save_english_words,
             reset_learning,
+            learning_export,
+            learning_import,
             restart_daemon,
             check_updates,
             apply_update,

@@ -325,8 +325,9 @@ apps = ["notepad.exe", "*steam*", 'C:\\Games\\game.exe']
    - 小文字ローマ字対象文字または全角かな/記号を受け取ると `Composing` へ遷移。
    - 大文字英字・数字・Space・Enter・Backspace 等は `handled: false` で素通し。
 2. **`Composing`（読み入力中）**:
-   - ローマ字入力で `reading` を更新し、`live_convert_after_ms = Some(live_delay_ms)`（未確定ローマ字が空または `"n"`/`"nn"` のとき）を返す。
-   - `Backspace`: まず `romaji.backspace()`、空なら `reading` 末尾 1 文字を削除。空になれば `Idle` へ。
+   - ローマ字入力でカーソル位置へ `reading` を挿入・更新し、カーソルが末尾かつ未確定ローマ字が空または `"n"`/`"nn"` のときに `live_convert_after_ms = Some(live_delay_ms)` を返す。
+   - `Left` / `Right` / `Home` / `End`: 未確定読み内のカーソルを移動し、`preedit_cursor` でフロントエンドへカーソル位置を伝える（途中編集中はライブ変換タイマーを止める）。
+   - `Backspace` / `Delete`: まず `romaji.backspace()`、空ならカーソル前後 1 文字を削除。空になれば `Idle` へ。
    - `Escape`: 全消去して `Idle` へ。
    - `Enter`: `romaji.flush()` して未変換のまま確定（`commit_text`）→ `Idle`。
    - `F6` / `F7`: 読みをひらがな / カタカナに一発変換して表示（または確定）。
@@ -349,9 +350,9 @@ apps = ["notepad.exe", "*steam*", 'C:\\Games\\game.exe']
      - `Shift + Space` / `Up` / `PageUp`: 前候補へ（循環）
      - `1`..`9`: 該当候補を選択（単一文節なら即確定、複数文節なら `ambiguous_focus` 有効時は次の曖昧語へ進み、無ければ確定；無効時は次文節へ進み末尾で確定）
      - `Right` / `Left`（修飾なし）: フォーカス文節を右/左へ移動
-     - `Shift + Right` / `Shift + Left`: フォーカス文節の区切りを 1 文字伸ばす / 縮める（`candidates_for` で候補引き直し）
+     - `Shift + Right` / `Shift + Left`: フォーカス文節の区切りを 1 文字伸ばす / 縮める（該当文節を `candidates_for` で引き直し、残りの末尾は確定済み前半を文脈として `segments()` で再分割する）
      - `Tab` / `Shift+Tab`: 次の/前の曖昧語（`ambiguous == true`）へジャンプ（無ければ次/前の文節）
-     - `Enter`: 全文節を結合して確定し、各文節（または確定語）に対して `learn()` を呼んで `Idle` へ
+     - `Enter`: 全文節を結合して確定し、各文節（または確定語）に対して `learn()` を呼ぶとともに、`auto_user_dict` 有効時は手動変更した文節をユーザー辞書へ記憶して `Idle` へ
      - `Escape` / `Backspace`: `Composing`（読み）へ戻る
      - 文字キー（小文字ローマ字等）: 現在の変換結果を確定して `learn()` し、新しい文字から `Composing` を開始
 5. **`FocusOut` / `Reset`**:

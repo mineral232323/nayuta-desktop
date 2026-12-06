@@ -124,6 +124,10 @@ typedef struct {
   const char *aux_text;
   const NayutaPreeditSpan *preedit;
   size_t preedit_len;
+  /*
+   Character offset of the caret inside the flattened `preedit`, or `-1` when unspecified.
+   */
+  int32_t preedit_cursor;
   const NayutaCandidateItem *candidates;
   size_t candidates_len;
   size_t candidate_cursor;

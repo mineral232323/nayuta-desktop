@@ -444,6 +444,35 @@ impl NayutaClient {
         }
     }
 
+    /// `UserDictExport`: exports the user dictionary as `reading\tsurface\n` TSV.
+    pub fn user_dict_export(&mut self) -> Result<String, ClientError> {
+        match self.send(&Request::UserDictExport)? {
+            Response::UserDictTsv(tsv) => Ok(tsv),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "UserDictTsv",
+            }),
+        }
+    }
+
+    /// `UserDictImport`: imports `reading\tsurface\n` TSV lines and returns newly added count.
+    pub fn user_dict_import(&mut self, tsv: &str) -> Result<usize, ClientError> {
+        match self.send(&Request::UserDictImport {
+            tsv: tsv.to_string(),
+        })? {
+            Response::ImportedCount(count) => Ok(count),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "ImportedCount",
+            }),
+        }
+    }
+
+    /// `UserDictClear`: removes every entry in the user dictionary.
+    pub fn user_dict_clear(&mut self) -> Result<(), ClientError> {
+        expect_ok(self.send(&Request::UserDictClear)?)
+    }
+
     /// `Shutdown`; the daemon replies before exiting.
     pub fn shutdown(&mut self) -> Result<(), ClientError> {
         expect_ok(self.send(&Request::Shutdown)?)
@@ -470,6 +499,30 @@ impl NayutaClient {
     /// `ResetLearning`.
     pub fn reset_learning(&mut self) -> Result<(), ClientError> {
         expect_ok(self.send(&Request::ResetLearning)?)
+    }
+
+    /// `LearningExport`: exports `online_learner.json`.
+    pub fn learning_export(&mut self) -> Result<String, ClientError> {
+        match self.send(&Request::LearningExport)? {
+            Response::LearningJson(json) => Ok(json),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "LearningJson",
+            }),
+        }
+    }
+
+    /// `LearningImport`: imports `online_learner.json` and returns the new update count.
+    pub fn learning_import(&mut self, json: &str) -> Result<u64, ClientError> {
+        match self.send(&Request::LearningImport {
+            json: json.to_string(),
+        })? {
+            Response::LearningUpdates(updates) => Ok(updates),
+            Response::Error { message } => Err(ClientError::Remote(message)),
+            _ => Err(ClientError::Unexpected {
+                expected: "LearningUpdates",
+            }),
+        }
     }
 
     /// `EnglishWordsGet`: reads `<data_dir>/en_words.txt`.

@@ -93,6 +93,22 @@ impl UserDictionary {
         true
     }
 
+    /// Inserts `(reading, surface)` at the front, or moves it to the front if already present.
+    ///
+    /// Returns `true` when the dictionary changed.
+    pub fn promote(&mut self, reading: &str, surface: &str) -> bool {
+        if reading.is_empty() || surface.is_empty() {
+            return false;
+        }
+        let list = self.entries.entry(reading.to_string()).or_default();
+        if list.first().is_some_and(|s| s == surface) {
+            return false;
+        }
+        list.retain(|s| s != surface);
+        list.insert(0, surface.to_string());
+        true
+    }
+
     /// Removes `(reading, surface)`. Returns `true` when something was removed.
     pub fn remove(&mut self, reading: &str, surface: &str) -> bool {
         let Some(list) = self.entries.get_mut(reading) else {
@@ -171,6 +187,11 @@ impl UserDictionary {
         self.entries.clear();
     }
 
+    /// Serializes the dictionary as `reading\tsurface\n` TSV (preserving candidate priority).
+    pub fn to_tsv(&self) -> String {
+        self.serialize()
+    }
+
     fn serialize(&self) -> String {
         let mut out = String::with_capacity(self.len() * 24);
         for (reading, surfaces) in &self.entries {
@@ -238,6 +259,15 @@ mod tests {
         assert!(!dict.add("x", ""));
         assert_eq!(dict.len(), 2);
         assert!(!dict.is_empty());
+
+        // promote bubbles an existing entry to index 0 without duplicating it.
+        assert!(!dict.promote("いーろんますく", "ヰーロン"));
+        assert!(dict.promote("いーろんますく", "イーロンマスク"));
+        assert_eq!(
+            dict.entries("いーろんますく"),
+            vec!["イーロンマスク".to_string(), "ヰーロン".to_string()]
+        );
+        assert!(dict.to_tsv().contains("いーろんますく\tイーロンマスク\n"));
     }
 
     #[test]

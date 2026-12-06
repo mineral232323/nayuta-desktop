@@ -152,9 +152,42 @@
               <span class="switch-track"></span>
             </label>
           </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-english-conversion" class="setting-title">カタカナ語を英語に変換</label>
+              <p class="setting-help">英単語辞書を使って日本語の読みから英語表記（例: あぷり → app）を候補に出します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-english-conversion" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-surface-refiner" class="setting-title">表記文 AI 補正（2 段目 Refiner）</label>
+              <p class="setting-help">文脈を見て接戦の誤変換を自動補正する 2 段目モデルを有効にします。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-surface-refiner" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
         </div>
 
         <div class="card">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label for="opt-auto-user-dict" class="setting-title">手動で直した変換をユーザー辞書に自動登録</label>
+              <p class="setting-help">文節変換で別の候補を選び直して確定すると、その「読み → 表記」をユーザー辞書に覚えて次回から優先します。</p>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="opt-auto-user-dict" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
           <div class="setting-row">
             <div class="setting-copy">
               <label for="opt-online-learning" class="setting-title">変換学習（ローカル）</label>
@@ -168,10 +201,13 @@
 
           <div class="setting-row">
             <div class="setting-copy">
-              <span class="setting-title">学習データのリセット</span>
-              <p class="setting-help">現在のローカル学習回数: <strong id="learning-count" class="mono">0</strong> 回。変換の癖を初期化したいときに実行します。</p>
+              <span class="setting-title">学習データのバックアップ・リセット</span>
+              <p class="setting-help">現在のローカル学習回数: <strong id="learning-count" class="mono">0</strong> 回。Android 版の学習 JSON とも相互インポートできます。</p>
             </div>
             <div class="inline-actions" id="reset-learning-controls">
+              <button type="button" class="btn btn-secondary" id="btn-export-learning">エクスポート</button>
+              <button type="button" class="btn btn-secondary" id="btn-import-learning">インポート</button>
+              <input type="file" id="file-import-learning" accept=".json,application/json" hidden />
               <button type="button" class="btn btn-secondary" id="btn-reset-learning">リセット</button>
               <button type="button" class="btn btn-danger" id="btn-reset-learning-confirm" hidden>本当に初期化</button>
               <button type="button" class="btn btn-ghost" id="btn-reset-learning-cancel" hidden>キャンセル</button>
@@ -403,7 +439,15 @@
         <div class="card dict-list-card">
           <div class="dict-toolbar">
             <input type="search" id="dict-search" class="search-input" placeholder="登録済みの単語を検索..." />
-            <span class="muted mono" id="dict-total-label">0 件</span>
+            <div class="inline-actions">
+              <span class="muted mono" id="dict-total-label">0 件</span>
+              <button type="button" class="btn btn-secondary" id="btn-export-dict">エクスポート</button>
+              <button type="button" class="btn btn-secondary" id="btn-import-dict">インポート</button>
+              <input type="file" id="file-import-dict" accept=".tsv,.txt,text/tab-separated-values,text/plain" hidden />
+              <button type="button" class="btn btn-secondary" id="btn-clear-dict">すべて削除</button>
+              <button type="button" class="btn btn-danger" id="btn-clear-dict-confirm" hidden>本当に全削除</button>
+              <button type="button" class="btn btn-ghost" id="btn-clear-dict-cancel" hidden>キャンセル</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="dict-table">

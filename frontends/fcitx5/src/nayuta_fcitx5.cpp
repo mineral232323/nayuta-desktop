@@ -637,18 +637,23 @@ void NayutaEngine::render(fcitx::InputContext *inputContext,
     }
   } else {
     fcitx::Text preedit;
+    std::string fullText;
     int cursorPos = -1;
     int byteOffset = 0;
     for (std::size_t i = 0; i < update->preedit_len; ++i) {
       const NayutaPreeditSpan &span = update->preedit[i];
       const std::string text = span.text != nullptr ? span.text : "";
       preedit.append(text, formatFlags(span.style));
+      fullText.append(text);
       byteOffset += static_cast<int>(text.size());
       if (span.style == NAYUTA_PREEDIT_SELECTED) {
         cursorPos = byteOffset;
       }
     }
-    if (cursorPos < 0) {
+    if (update->preedit_cursor >= 0) {
+      cursorPos = static_cast<int>(byteOffsetForCodepoint(
+          fullText, static_cast<std::size_t>(update->preedit_cursor)));
+    } else if (cursorPos < 0) {
       cursorPos = byteOffset;
     }
     // GTK3 / WebKitGTK (fcitx5-gtk) requires a valid non-negative UTF-8 byte cursor and

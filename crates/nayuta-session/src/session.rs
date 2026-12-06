@@ -148,18 +148,23 @@ impl Converter for NullConverter {
 pub struct Session {
     romaji: RomajiState,
     reading: String,
+    /// Character cursor inside `reading` (`0..=reading.chars().count()`) while `Composing`.
+    cursor: usize,
     /// Raw ASCII romaji keystrokes typed for the current Japanese composition (cleared on
     /// non-ASCII input or mid-reading deletion so auto-English never fires on stale text).
     raw_romaji: String,
     state: SessionState,
     segments: Vec<Segment>,
     selected: Vec<usize>,
+    /// Whether the user manually picked or cycled a candidate for each segment.
+    touched: Vec<bool>,
     focused: usize,
     live_delay_ms: u32,
     shift_latin: bool,
     auto_english: AutoEnglishMode,
     auto_return_to_japanese: bool,
     online_learning: bool,
+    auto_user_dict: bool,
     ambiguous_focus: bool,
     live_ambiguous_candidates: bool,
     /// Whether the current `LatinComposing` session was entered automatically (from lowercase
@@ -174,6 +179,7 @@ impl fmt::Debug for Session {
         f.debug_struct("Session")
             .field("state", &self.state)
             .field("reading", &self.reading)
+            .field("cursor", &self.cursor)
             .field("raw_romaji", &self.raw_romaji)
             .field("pending", &self.romaji.pending())
             .field("segments", &self.segments.len())
@@ -183,6 +189,7 @@ impl fmt::Debug for Session {
             .field("auto_english", &self.auto_english)
             .field("auto_return_to_japanese", &self.auto_return_to_japanese)
             .field("online_learning", &self.online_learning)
+            .field("auto_user_dict", &self.auto_user_dict)
             .field("ambiguous_focus", &self.ambiguous_focus)
             .field("live_ambiguous_candidates", &self.live_ambiguous_candidates)
             .field("auto_latin", &self.auto_latin)
@@ -246,16 +253,19 @@ impl Session {
         Session {
             romaji: RomajiState::new(),
             reading: String::new(),
+            cursor: 0,
             raw_romaji: String::new(),
             state: SessionState::Idle,
             segments: Vec::new(),
             selected: Vec::new(),
+            touched: Vec::new(),
             focused: 0,
             live_delay_ms,
             shift_latin: true,
             auto_english,
             auto_return_to_japanese: true,
             online_learning: true,
+            auto_user_dict: true,
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
             auto_latin: false,
@@ -280,6 +290,7 @@ impl Session {
         self.auto_english = config.auto_english.into();
         self.auto_return_to_japanese = config.auto_return_to_japanese;
         self.online_learning = config.online_learning;
+        self.auto_user_dict = config.auto_user_dict;
         self.ambiguous_focus = config.ambiguous_focus;
         self.live_ambiguous_candidates = config.live_ambiguous_candidates;
     }
@@ -322,6 +333,21 @@ impl Session {
     /// Updates automatic candidate display for ambiguous segments after live conversion.
     pub fn set_live_ambiguous_candidates(&mut self, enabled: bool) {
         self.live_ambiguous_candidates = enabled;
+    }
+
+    /// Whether manually chosen segment candidates are saved to the user dictionary on commit.
+    pub fn auto_user_dict(&self) -> bool {
+        self.auto_user_dict
+    }
+
+    /// Updates automatic user-dictionary registration for manually chosen candidates.
+    pub fn set_auto_user_dict(&mut self, enabled: bool) {
+        self.auto_user_dict = enabled;
+    }
+
+    /// Character cursor position inside [`reading`](Self::reading) while composing.
+    pub fn composing_cursor(&self) -> usize {
+        self.cursor
     }
 
     /// Current state.
@@ -526,6 +552,7 @@ impl Session {
             KeyCode::Char(c) if is_typing_char(*c, key) => {
                 self.state = SessionState::Composing;
                 self.reading.clear();
+                self.cursor = 0;
                 self.begin_typing(*c);
                 self.composing_ui(true)
             }
@@ -631,31 +658,92 @@ impl Session {
                 self.commit_ui(text, true)
             }
             KeyCode::Backspace => {
+                let was_at_end = self.cursor >= self.reading_len();
                 let pending_len = self.romaji.pending().len();
                 if self.romaji.backspace() {
-                    let removed = pending_len.saturating_sub(self.romaji.pending().len());
-                    for _ in 0..removed {
-                        self.raw_romaji.pop();
+                    if was_at_end {
+                        let removed = pending_len.saturating_sub(self.romaji.pending().len());
+                        for _ in 0..removed {
+                            self.raw_romaji.pop();
+                        }
+                    } else {
+                        self.raw_romaji.clear();
                     }
-                    self.romaji.reabsorb_suffix(&mut self.reading);
+                    self.reabsorb_romaji_at_cursor();
                     if self.reading.is_empty() && self.romaji.is_empty() {
                         self.reset_state();
                         return self.empty_ui(true);
                     }
                     return self.composing_ui(true);
                 }
-                if self.reading.pop().is_some() {
+                if self.cursor > 0 {
                     // Once an already-converted kana is deleted, stop tracking raw romaji for this
                     // composition so auto-English never mismatches the edited text.
                     self.raw_romaji.clear();
-                    self.romaji.reabsorb_suffix(&mut self.reading);
+                    let (mut prefix, suffix) = self.split_reading_at_cursor();
+                    if prefix.pop().is_some() {
+                        self.romaji.reabsorb_suffix(&mut prefix);
+                        self.cursor = prefix.chars().count();
+                        prefix.push_str(&suffix);
+                        self.reading = prefix;
+                        if self.reading.is_empty() && self.romaji.is_empty() {
+                            self.reset_state();
+                            return self.empty_ui(true);
+                        }
+                        return self.composing_ui(true);
+                    }
+                }
+                if !self.reading.is_empty() || !self.romaji.is_empty() {
+                    return self.composing_ui(true).live_after(None);
+                }
+                UiUpdate::passthrough()
+            }
+            KeyCode::Delete => {
+                if !self.romaji.is_empty() {
+                    self.raw_romaji.clear();
+                    self.absorb_pending_romaji();
+                }
+                if self.cursor < self.reading_len() {
+                    self.raw_romaji.clear();
+                    let (mut prefix, suffix) = self.split_reading_at_cursor();
+                    let mut chars = suffix.chars();
+                    let _ = chars.next();
+                    prefix.push_str(chars.as_str());
+                    self.reading = prefix;
                     if self.reading.is_empty() && self.romaji.is_empty() {
                         self.reset_state();
                         return self.empty_ui(true);
                     }
                     return self.composing_ui(true);
                 }
-                UiUpdate::passthrough()
+                self.composing_ui(true).live_after(None)
+            }
+            KeyCode::Left if !key.modifiers.shift => {
+                self.raw_romaji.clear();
+                self.absorb_pending_romaji();
+                self.cursor = self.cursor.saturating_sub(1);
+                self.composing_ui(true).live_after(None)
+            }
+            KeyCode::Right if !key.modifiers.shift => {
+                self.raw_romaji.clear();
+                self.absorb_pending_romaji();
+                let len = self.reading_len();
+                if self.cursor < len {
+                    self.cursor += 1;
+                }
+                self.composing_ui(true).live_after(None)
+            }
+            KeyCode::Home => {
+                self.raw_romaji.clear();
+                self.absorb_pending_romaji();
+                self.cursor = 0;
+                self.composing_ui(true).live_after(None)
+            }
+            KeyCode::End => {
+                self.raw_romaji.clear();
+                self.absorb_pending_romaji();
+                self.cursor = self.reading_len();
+                self.composing_ui(true).live_after(None)
             }
             KeyCode::Escape => {
                 self.reset_state();
@@ -722,7 +810,9 @@ impl Session {
                 self.state = SessionState::Composing;
                 self.segments.clear();
                 self.selected.clear();
+                self.touched.clear();
                 self.focused = 0;
+                self.cursor = self.reading_len();
                 self.begin_typing(*c);
                 self.composing_ui(true)
             }
@@ -763,7 +853,9 @@ impl Session {
                 self.state = SessionState::Composing;
                 self.segments.clear();
                 self.selected.clear();
+                self.touched.clear();
                 self.focused = 0;
+                self.cursor = self.reading_len();
                 // Do not re-arm live conversion after an explicit cancel so the user can commit
                 // the hiragana reading with Enter without fighting the timer.
                 self.composing_ui(true).live_after(None)
@@ -823,11 +915,11 @@ impl Session {
                 self.segment_ui(true)
             }
             KeyCode::Right if shift => {
-                self.extend_segment(converter);
+                self.extend_segment(context(surrounding_context), converter);
                 self.segment_ui(true)
             }
             KeyCode::Left if shift => {
-                self.shrink_segment(converter);
+                self.shrink_segment(context(surrounding_context), converter);
                 self.segment_ui(true)
             }
             KeyCode::Right => {
@@ -857,7 +949,9 @@ impl Session {
                 self.state = SessionState::Composing;
                 self.segments.clear();
                 self.selected.clear();
+                self.touched.clear();
                 self.focused = 0;
+                self.cursor = self.reading_len();
                 self.composing_ui(true).live_after(None)
             }
             KeyCode::F6 => self.commit_reading_as_hiragana(),
@@ -870,10 +964,58 @@ impl Session {
 
     // ------------------------------------------------------------- helpers
 
-    /// Appends one typed character (romaji or full-width kana) to the reading.
+    fn reading_len(&self) -> usize {
+        self.reading.chars().count()
+    }
+
+    fn split_reading_at_cursor(&self) -> (String, String) {
+        let len = self.reading_len();
+        let pos = self.cursor.min(len);
+        if pos == len {
+            return (self.reading.clone(), String::new());
+        }
+        let byte_idx = self
+            .reading
+            .char_indices()
+            .nth(pos)
+            .map(|(i, _)| i)
+            .unwrap_or(self.reading.len());
+        (
+            self.reading[..byte_idx].to_string(),
+            self.reading[byte_idx..].to_string(),
+        )
+    }
+
+    fn insert_at_cursor(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let len = self.reading_len();
+        if self.cursor >= len {
+            self.reading.push_str(text);
+            self.cursor = self.reading_len();
+        } else {
+            let (mut prefix, suffix) = self.split_reading_at_cursor();
+            prefix.push_str(text);
+            self.cursor = prefix.chars().count();
+            prefix.push_str(&suffix);
+            self.reading = prefix;
+        }
+    }
+
+    fn reabsorb_romaji_at_cursor(&mut self) {
+        let (mut prefix, suffix) = self.split_reading_at_cursor();
+        self.romaji.reabsorb_suffix(&mut prefix);
+        self.cursor = prefix.chars().count();
+        prefix.push_str(&suffix);
+        self.reading = prefix;
+    }
+
+    /// Inserts one typed character (romaji or full-width kana) at the composing cursor.
     fn begin_typing(&mut self, c: char) {
+        let at_end = self.cursor >= self.reading_len();
         if is_romaji_char(c) {
-            if c.is_ascii_alphabetic() {
+            if at_end && c.is_ascii_alphabetic() {
                 // Only keep raw_romaji clean when we started from empty or already tracking ASCII.
                 if self.reading.is_empty() && self.romaji.is_empty() || !self.raw_romaji.is_empty() {
                     self.raw_romaji.push(c);
@@ -882,10 +1024,11 @@ impl Session {
                 self.raw_romaji.clear();
             }
             let kana = self.romaji.input(c);
-            self.reading.push_str(&kana);
+            self.insert_at_cursor(&kana);
         } else {
             self.raw_romaji.clear();
-            self.reading.push(c);
+            let mut buf = [0u8; 4];
+            self.insert_at_cursor(c.encode_utf8(&mut buf));
         }
     }
 
@@ -937,6 +1080,7 @@ impl Session {
                 self.reset_state();
                 self.state = SessionState::Composing;
                 self.reading = kana;
+                self.cursor = self.reading_len();
                 self.raw_romaji = raw;
                 let mut update = self.composing_ui(true);
                 update.commit_text = Some(committed);
@@ -1007,6 +1151,7 @@ impl Session {
             ambiguity_score: f32::NEG_INFINITY,
         }];
         self.selected = vec![0];
+        self.touched = vec![false];
         self.focused = 0;
         self.state = SessionState::SegmentConverting;
         Some(self.current_ui(true))
@@ -1054,6 +1199,7 @@ impl Session {
                 ambiguity_score: f32::NEG_INFINITY,
             }];
             self.selected = vec![0];
+            self.touched = vec![false];
             self.focused = 0;
         } else if self.segments.len() == 1 {
             let cands = &mut self.segments[0].candidates;
@@ -1098,9 +1244,9 @@ impl Session {
             return;
         }
         if pending == "n" || pending == "nn" {
-            self.reading.push('ん');
+            self.insert_at_cursor("ん");
         } else {
-            self.reading.push_str(&pending);
+            self.insert_at_cursor(&pending);
         }
     }
 
@@ -1161,6 +1307,7 @@ impl Session {
             }
         }
         self.selected = vec![0; segments.len()];
+        self.touched = vec![false; segments.len()];
         self.segments = segments;
         self.focused = 0;
     }
@@ -1193,34 +1340,26 @@ impl Session {
         if let Some(selected) = self.selected.get_mut(index) {
             *selected = 0;
         }
+        if let Some(touched) = self.touched.get_mut(index) {
+            *touched = false;
+        }
     }
 
-    fn extend_segment(&mut self, converter: &dyn Converter) {
+    fn extend_segment(&mut self, surrounding_context: &str, converter: &dyn Converter) {
         if self.segments.is_empty() {
             return;
         }
         let focused = self.focused.min(self.segments.len() - 1);
-        let chars_len = self.reading.chars().count();
-        let next = focused + 1;
-        if next < self.segments.len() {
-            self.segments[focused].end += 1;
-            self.segments[next].start += 1;
-            if self.segments[next].len() == 0 {
-                self.segments.remove(next);
-                if next < self.selected.len() {
-                    self.selected.remove(next);
-                }
-            } else {
-                self.requery_segment(next, converter);
-            }
-            self.requery_segment(focused, converter);
-        } else if self.segments[focused].end < chars_len {
-            self.segments[focused].end += 1;
-            self.requery_segment(focused, converter);
+        let chars_len = self.reading_len();
+        if self.segments[focused].end >= chars_len {
+            return;
         }
+        self.segments[focused].end += 1;
+        self.requery_segment(focused, converter);
+        self.resplit_suffix_after(focused, surrounding_context, converter);
     }
 
-    fn shrink_segment(&mut self, converter: &dyn Converter) {
+    fn shrink_segment(&mut self, surrounding_context: &str, converter: &dyn Converter) {
         if self.segments.is_empty() {
             return;
         }
@@ -1228,27 +1367,80 @@ impl Session {
         if self.segments[focused].len() <= 1 {
             return;
         }
-        let old_end = self.segments[focused].end;
-        self.segments[focused].end = old_end - 1;
-        let next = focused + 1;
-        if next < self.segments.len() {
-            self.segments[next].start = old_end - 1;
-            self.requery_segment(next, converter);
-        } else {
-            self.segments.insert(
-                next,
-                Segment {
-                    start: old_end - 1,
-                    end: old_end,
-                    candidates: Vec::new(),
-                    ambiguous: false,
-                    ambiguity_score: f32::NEG_INFINITY,
-                },
-            );
-            self.selected.insert(next, 0);
-            self.requery_segment(next, converter);
-        }
+        self.segments[focused].end -= 1;
         self.requery_segment(focused, converter);
+        self.resplit_suffix_after(focused, surrounding_context, converter);
+    }
+
+    /// Re-converts everything after `prefix_index` using the confirmed prefix as context.
+    fn resplit_suffix_after(
+        &mut self,
+        prefix_index: usize,
+        surrounding_context: &str,
+        converter: &dyn Converter,
+    ) {
+        let chars = self.reading_chars();
+        let tail_start = self.segments[prefix_index].end.min(chars.len());
+        self.segments.truncate(prefix_index + 1);
+        self.selected.truncate(prefix_index + 1);
+        self.touched.truncate(prefix_index + 1);
+        if tail_start >= chars.len() {
+            return;
+        }
+
+        let prefix_surfaces: String = self
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(i, seg)| seg.surface(self.selected_candidate(i)))
+            .collect();
+        let prefix_context = format!("{surrounding_context}{prefix_surfaces}");
+        let suffix_reading = span_string(&chars, tail_start, chars.len());
+        let tail_segs = converter.segments(&suffix_reading, &prefix_context);
+
+        let mut cursor = tail_start;
+        for seg in tail_segs {
+            let start = (tail_start + seg.start).min(chars.len());
+            let end = (tail_start + seg.end).min(chars.len());
+            if start != cursor || end <= start {
+                continue;
+            }
+            let mut candidates = seg.candidates;
+            if candidates.is_empty() {
+                let span = span_string(&chars, start, end);
+                candidates = converter.candidates_for(&span);
+                if candidates.is_empty() {
+                    candidates.push(span);
+                }
+            }
+            self.segments.push(Segment {
+                start,
+                end,
+                candidates,
+                ambiguous: seg.ambiguous,
+                ambiguity_score: seg.ambiguity_score,
+            });
+            self.selected.push(0);
+            self.touched.push(false);
+            cursor = end;
+        }
+
+        if cursor < chars.len() {
+            let span = span_string(&chars, cursor, chars.len());
+            let mut candidates = converter.candidates_for(&span);
+            if candidates.is_empty() {
+                candidates.push(span);
+            }
+            self.segments.push(Segment {
+                start: cursor,
+                end: chars.len(),
+                candidates,
+                ambiguous: false,
+                ambiguity_score: f32::NEG_INFINITY,
+            });
+            self.selected.push(0);
+            self.touched.push(false);
+        }
     }
 
     fn cycle_candidate(&mut self, forward: bool) {
@@ -1265,6 +1457,9 @@ impl Session {
         } else {
             (current + count - 1) % count
         };
+        if let Some(slot) = self.touched.get_mut(self.focused) {
+            *slot = true;
+        }
     }
 
     fn has_ambiguous_segment(&self) -> bool {
@@ -1326,6 +1521,9 @@ impl Session {
             return self.segment_ui(true);
         }
         self.selected[self.focused] = index;
+        if let Some(slot) = self.touched.get_mut(self.focused) {
+            *slot = true;
+        }
         if self.segments.len() == 1 {
             let text = self.commit_segments(context(surrounding_context), converter);
             return self.commit_ui(text, true);
@@ -1362,6 +1560,14 @@ impl Session {
             };
 
             sentence.push_str(&surface);
+
+            if self.auto_user_dict
+                && self.touched.get(index).copied().unwrap_or(false)
+                && !reading.is_empty()
+                && !surface.is_empty()
+            {
+                converter.remember_user_entry(&reading, &surface);
+            }
 
             let candidates: Vec<String> = segment
                 .candidates
@@ -1424,11 +1630,13 @@ impl Session {
     fn reset_state(&mut self) {
         self.romaji.reset();
         self.reading.clear();
+        self.cursor = 0;
         self.raw_romaji.clear();
         self.state = SessionState::Idle;
         self.auto_latin = false;
         self.segments.clear();
         self.selected.clear();
+        self.touched.clear();
         self.focused = 0;
     }
 
@@ -1466,16 +1674,28 @@ impl Session {
     }
 
     fn composing_ui(&self, handled: bool) -> UiUpdate {
-        let text = format!("{}{}", self.reading, self.romaji.pending_display());
+        let reading_len = self.reading_len();
+        let cursor = self.cursor.min(reading_len);
+        let pending = self.romaji.pending_display();
+        let text = if cursor >= reading_len {
+            format!("{}{}", self.reading, pending)
+        } else {
+            let (prefix, suffix) = self.split_reading_at_cursor();
+            format!("{prefix}{pending}{suffix}")
+        };
         let mut update = UiUpdate::passthrough().handled(handled);
         if !text.is_empty() {
             update.preedit = vec![PreeditSpan {
                 text,
                 style: PreeditStyle::Underline,
             }];
+            if cursor < reading_len {
+                update.preedit_cursor = Some(cursor + pending.chars().count());
+            }
         }
         if self.live_delay_ms > 0
             && !self.reading.is_empty()
+            && cursor >= reading_len
             && self.romaji.is_ready_to_live_convert()
         {
             update.live_convert_after_ms = Some(self.live_delay_ms);
