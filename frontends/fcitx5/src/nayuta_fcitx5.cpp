@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -747,21 +748,31 @@ void NayutaEngine::armLiveTimer(fcitx::InputContext *inputContext,
   if (inputContext == nullptr || afterMs == 0) {
     return;
   }
+  // Once the instance is shutting down the event loop may already be gone, and asking it for a new
+  // timer throws EventLoopException (seen as "Stale file handle"). An addon must never take its
+  // host down: the timer only shortens the wait for live conversion, so skipping it is safe.
+  if (instance_ == nullptr || instance_->exiting()) {
+    return;
+  }
   liveUuid_ = inputContext->uuid();
   const std::uint64_t generation = ++liveGeneration_;
-  liveTimer_ = instance_->eventLoop().addTimeEvent(
-      CLOCK_MONOTONIC,
-      fcitx::now(CLOCK_MONOTONIC) + static_cast<std::uint64_t>(afterMs) * 1000,
-      0, [this, generation](fcitx::EventSourceTime *, std::uint64_t) {
-        if (generation != liveGeneration_) {
+  try {
+    liveTimer_ = instance_->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC,
+        fcitx::now(CLOCK_MONOTONIC) + static_cast<std::uint64_t>(afterMs) * 1000,
+        0, [this, generation](fcitx::EventSourceTime *, std::uint64_t) {
+          if (generation != liveGeneration_) {
+            return false;
+          }
+          // Keep the event source alive until the callback returns: `onLiveTimer` re-arms or
+          // disarms the timer.
+          std::unique_ptr<fcitx::EventSourceTime> timer = std::move(liveTimer_);
+          onLiveTimer();
           return false;
-        }
-        // Keep the event source alive until the callback returns: `onLiveTimer` re-arms or
-        // disarms the timer.
-        std::unique_ptr<fcitx::EventSourceTime> timer = std::move(liveTimer_);
-        onLiveTimer();
-        return false;
-      });
+        });
+  } catch (const std::exception &) {
+    liveTimer_.reset();
+  }
 }
 
 void NayutaEngine::disarmLiveTimer() {
