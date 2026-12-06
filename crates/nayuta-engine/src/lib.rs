@@ -28,15 +28,18 @@ mod english;
 mod english_words;
 pub mod error;
 pub mod lattice;
+pub mod numeral;
+mod unigram_vocab;
 mod user_dict;
 mod vocab;
 
 pub use assets::{resolve_assets_dir, resolve_data_dir, ASSETS_ENV, DATA_ENV};
 pub use bert::{
-    encode_refiner_input, BertScorer, EncodedRefinerInput, OnlineLearner, OnlineLearnerState,
-    PhiResult, RefinerOutput, SpanRequest, SurfaceRefiner, DEFAULT_INTRA_THREADS,
-    MAX_CANDIDATES as BERT_MAX_CANDIDATES,
+    encode_refiner_input, encode_refiner_input_with_vocab, BertScorer, EncodedRefinerInput,
+    OnlineLearner, OnlineLearnerState, PhiResult, RefinerOutput, RefinerVocab, SpanRequest,
+    SurfaceRefiner, DEFAULT_INTRA_THREADS, MAX_CANDIDATES as BERT_MAX_CANDIDATES,
     MAX_CTX as BERT_MAX_CTX, MAX_READ as BERT_MAX_READ, MAX_SURF as BERT_MAX_SURF,
+    VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
 };
 pub use bigram::{BigramLM, BIGRAM_MAGIC};
 pub use dictionary::{Dictionary, NDICT_HEADER, NDICT_MAGIC, NDICT_VERSION, UNKNOWN_COST};
@@ -54,6 +57,7 @@ pub use lattice::{
     REFINER_AMBIGUITY_ERR_THRESHOLD, REFINER_DEFAULT_LOGP, REFINER_TAU_ERR_APPLY, REFINER_TAU_MARGIN,
     USER_COST, WANT, WORST_LOGPROB,
 };
+pub use unigram_vocab::UnigramVocab;
 pub use user_dict::UserDictionary;
 pub use vocab::CharVocab;
 

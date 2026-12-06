@@ -306,6 +306,14 @@ impl NayutaEngine {
         self.refiner.is_some() && self.refiner_runtime_enabled.load(Ordering::Relaxed)
     }
 
+    /// Whether the loaded scorer supports online learning (`w`/`extra`/`phi` tensors).
+    pub fn supports_online_learning(&self) -> bool {
+        self.scorer
+            .as_ref()
+            .is_some_and(BertScorer::supports_online_learning)
+            && self.lock_learner().is_some()
+    }
+
     /// Number of applied online-learning updates.
     pub fn online_update_count(&self) -> u64 {
         self.lock_learner()
@@ -633,11 +641,19 @@ impl NayutaEngine {
         let span_cands: Vec<Vec<ArcCandidate>> = best
             .iter()
             .map(|a| {
-                build_refiner_span_candidates(
-                    a,
-                    &source.candidates(chars, a.start, a.end).unwrap_or_default(),
-                    refiner.max_candidates(),
-                )
+                let mut base_cands = source.candidates(chars, a.start, a.end).unwrap_or_default();
+                if a.end - a.start >= 2 && base_cands.len() < refiner.max_candidates() {
+                    let span_read: String = chars[a.start..a.end].iter().collect();
+                    if let Some(num_surf) = crate::numeral::parse_compound(&span_read) {
+                        if !base_cands.iter().any(|c| c.surface == num_surf) {
+                            base_cands.push(ArcCandidate::new(
+                                num_surf,
+                                crate::numeral::DEFAULT_NUMERAL_COST,
+                            ));
+                        }
+                    }
+                }
+                build_refiner_span_candidates(a, &base_cands, refiner.max_candidates())
             })
             .collect();
         let s1 = compute_span_local_scores(&best, &span_cands, lm, Some(&logp), BETA);
@@ -882,6 +898,9 @@ impl Converter for NayutaEngine {
             push(&cand.surface, &mut out);
         }
         push(&hira2kata(reading), &mut out);
+        if let Some(num_surf) = crate::numeral::parse_compound(reading) {
+            push(&num_surf, &mut out);
+        }
         push(reading, &mut out);
         out
     }
@@ -1039,6 +1058,10 @@ mod tests {
         assert!(cands.contains(&"キョウ".to_string()));
         assert!(cands.ends_with(&["きょう".to_string()]));
         assert!(engine.candidates_for("").is_empty());
+
+        let num_cands = engine.candidates_for("さんびゃく");
+        assert!(num_cands.contains(&"300".to_string()));
+        assert!(!engine.candidates_for("に").contains(&"2".to_string()));
     }
 
     #[test]
