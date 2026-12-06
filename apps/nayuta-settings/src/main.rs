@@ -445,6 +445,28 @@ fn exit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // After an in-place Linux tarball/.deb update overwrites the running binary, `/proc/self/exe`
+    // resolves with a trailing ` (deleted)` suffix; launch the updated on-disk path instead.
+    #[cfg(unix)]
+    let exe = if !exe.exists() {
+        exe.to_string_lossy()
+            .strip_suffix(" (deleted)")
+            .map(std::path::PathBuf::from)
+            .filter(|candidate| candidate.exists())
+            .unwrap_or(exe)
+    } else {
+        exe
+    };
+    std::process::Command::new(&exe)
+        .spawn()
+        .map_err(|e| format!("設定アプリを再起動できませんでした: {e}"))?;
+    app.exit(0);
+    Ok(())
+}
+
 fn main() {
     // On Wayland sessions, GTK3's `im-fcitx5.so` module misreports the WebKitGTK preedit caret
     // offset (anchoring it before the preedit text), whereas GTK3's native `wayland` IM module
@@ -499,6 +521,7 @@ fn main() {
             apply_update,
             open_release_page,
             exit_app,
+            restart_app,
             keymap_conflicts,
             default_keymap,
         ])

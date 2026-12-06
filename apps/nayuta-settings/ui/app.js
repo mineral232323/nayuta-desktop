@@ -27,6 +27,7 @@
     initial_intra_threads: 2,
     current_version: "-",
     latest_check: null,
+    update_applied: null,
     update_busy: false,
     user_dict: [],
     english_words: "",
@@ -737,15 +738,43 @@
     const statusEl = $("update-status-text");
     const checkBtn = $("btn-check-updates");
     const nowBtn = $("btn-update-now");
+    const restartBtn = $("btn-update-restart");
     const openBtn = $("btn-update-open");
 
     checkBtn.disabled = state.update_busy;
     nowBtn.disabled = state.update_busy || !check || !check.recommended_asset;
+    restartBtn.disabled = state.update_busy;
 
     if (!check) {
+      banner.classList.remove("is-applied");
+      restartBtn.hidden = true;
       banner.hidden = true;
       return;
     }
+
+    const appliedSameVersion =
+      state.update_applied &&
+      check.latest &&
+      check.latest.tag_name === state.update_applied.version;
+
+    if (appliedSameVersion) {
+      banner.classList.add("is-applied");
+      if (!state.update_busy) {
+        statusEl.textContent = `${state.update_applied.version} へ更新済み（設定アプリの再起動待ち）`;
+      }
+      $("update-banner-title").textContent = `${state.update_applied.version} へ更新しました`;
+      $("update-banner-sub").textContent = state.update_applied.message;
+      $("update-banner-notes").hidden = true;
+      $("update-command-box").hidden = true;
+      nowBtn.hidden = true;
+      openBtn.hidden = true;
+      restartBtn.hidden = false;
+      banner.hidden = false;
+      return;
+    }
+
+    banner.classList.remove("is-applied");
+    restartBtn.hidden = true;
 
     if (check.update_available && check.latest) {
       if (!state.update_busy) {
@@ -821,7 +850,10 @@
       if (outcome.status === "installer_launched") {
         setTimeout(() => invoke("exit_app"), 800);
       } else if (outcome.status === "updated_restart_required") {
-        $("btn-update-now").hidden = true;
+        state.update_applied = {
+          version: outcome.version,
+          message: outcome.message,
+        };
         await loadState(true);
       }
     } catch (err) {
@@ -835,6 +867,13 @@
 
   $("btn-check-updates").addEventListener("click", () => runUpdateCheck({ silent: false }));
   $("btn-update-now").addEventListener("click", runApplyUpdate);
+  $("btn-update-restart").addEventListener("click", async () => {
+    try {
+      await invoke("restart_app");
+    } catch (err) {
+      showToast(`再起動エラー: ${err}`, true);
+    }
+  });
   $("btn-update-dismiss").addEventListener("click", () => {
     $("update-banner").hidden = true;
   });

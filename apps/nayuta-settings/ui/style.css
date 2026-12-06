@@ -988,6 +988,14 @@ textarea:focus {
   display: none;
 }
 
+.update-banner.is-applied {
+  background: var(--badge-ok-bg);
+}
+
+.update-banner.is-applied .update-banner-title {
+  color: var(--badge-ok-fg);
+}
+
 .update-banner-head {
   display: flex;
   align-items: flex-start;
