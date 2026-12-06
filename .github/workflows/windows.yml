@@ -105,6 +105,11 @@ jobs:
             Write-Warning 'DllMain is not listed as an export (expected for the MSVC entry point)'
           }
 
+          $headers = (& $dumpbin /nologo /summary $dll) | Out-String
+          if ($headers -notmatch '\.rsrc\b') {
+            throw 'nayuta_tsf.dll is missing the .rsrc section (embedded profile icon)'
+          }
+
       - name: Build nayuta-settings
         run: cargo build --release --manifest-path apps\nayuta-settings\Cargo.toml
 
