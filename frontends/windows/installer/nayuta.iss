@@ -86,6 +86,9 @@ Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /grant ""*S-1-15-2-2:(OI)(C
 ; Register the in-process COM server / TSF profile.
 Filename: "{sys}\regsvr32.exe"; Parameters: "/s ""{app}\{#TsfDllName}"""; Flags: runhidden waituntilterminated; StatusMsg: "テキストサービスを登録しています..."
 
+; Add Nayuta to the current user's Japanese keyboard list so it appears in Advanced keyboard settings immediately.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""try {{ $tip='0411:{{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B01}{{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B02}'; $l=Get-WinUserLanguageList; $ja=$l|Where-Object{{$_.LanguageTag -match '^ja(-|$)'}|Select-Object -First 1; if(-not $ja){{$a=New-WinUserLanguageList -Language 'ja';$l.Add($a[0]);$ja=$a[0]}; if($ja.InputMethodTips -notcontains $tip){{$ja.InputMethodTips.Add($tip);Set-WinUserLanguageList $l -Force} } catch {{}"""; Flags: runhidden waituntilterminated; StatusMsg: "日本語キーボード一覧に Nayuta を追加しています..."
+
 #if FileExists(AddBackslash(SourcePath) + "..\..\..\dist\vc_redist.x64.exe")
 ; Install Microsoft Visual C++ 2015-2022 Redistributable (x64) required by MSVC binaries and onnxruntime.dll.
 Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; Flags: runhidden waituntilterminated; StatusMsg: "Visual C++ ランタイムをインストールしています..."
@@ -95,7 +98,8 @@ Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; F
 Filename: "{app}\{#DaemonExeName}"; Flags: runhidden nowait
 
 [UninstallRun]
-; Deregister the text service first, then stop the daemon so nothing holds the DLL.
+; Remove Nayuta from the user's keyboard list, deregister the text service, then stop the daemon.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""try {{ $tip='0411:{{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B01}{{8C4D3B2A-6E1F-4A95-9B3C-7D2E5F1A4B02}'; $l=Get-WinUserLanguageList; $c=$false; foreach($x in $l){{if($x.InputMethodTips.Remove($tip)){{$c=$true}}; if($c){{Set-WinUserLanguageList $l -Force} } catch {{}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveTip"
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\{#TsfDllName}"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterTsf"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#DaemonExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopDaemon"
 
