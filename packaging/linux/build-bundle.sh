@@ -216,3 +216,12 @@ install -m 0755 packaging/linux/uninstall.sh "$OUT_DIR/uninstall.sh"
 SIZE="$(du -sh "$OUT_DIR" | cut -f1)"
 log "bundle ready: ${OUT_DIR#$REPO_ROOT/} ($SIZE, version $VERSION)"
 find "$OUT_DIR" -maxdepth 2 -mindepth 1 | sed "s|$OUT_DIR|.|" | sort | sed 's/^/    /'
+
+# The tarball is what the curl one-liner downloads. It used to be assembled only by CI, so a local
+# run left no archive behind; ownership is normalised so unprivileged users never care who built it.
+TARBALL="$(dirname "$OUT_DIR")/$(basename "$OUT_DIR").tar.gz"
+log "packing ${TARBALL#$REPO_ROOT/}"
+rm -f "$TARBALL"
+tar -C "$(dirname "$OUT_DIR")" --owner=0 --group=0 --numeric-owner \
+  -czf "$TARBALL" "$(basename "$OUT_DIR")"
+log "tarball: ${TARBALL#$REPO_ROOT/} ($(du -h "$TARBALL" | cut -f1))"

@@ -27,6 +27,9 @@
 set -euo pipefail
 
 REPO="${NAYUTA_REPO:-mineral232323/nayuta-desktop}"
+# Base URL of the release downloads; overridable so the installer can be exercised against a local
+# file server (or a mirror) without publishing anything.
+RELEASE_BASE="${NAYUTA_RELEASE_BASE:-https://github.com/$REPO/releases}"
 ASSET_NAME="nayuta-linux-x64.tar.gz"
 
 SELF="${BASH_SOURCE[0]:-}"
@@ -56,6 +59,7 @@ Usage: install.sh [options]
 
 Environment:
   NAYUTA_REPO         GitHub owner/repo to download from (default mineral232323/nayuta-desktop)
+  NAYUTA_RELEASE_BASE base URL for downloads (default https://github.com/$NAYUTA_REPO/releases)
   NAYUTA_SUDO         command used for --system when not root (default: sudo)
 EOF
 }
@@ -65,6 +69,16 @@ warn() { printf '\033[33mwarning:\033[0m %s\n' "$*" >&2; }
 die() {
   printf '\033[31merror:\033[0m %s\n' "$*" >&2
   exit 1
+}
+
+# curl with HTTPS enforced for the default GitHub base, but plain HTTP allowed for an explicit
+# NAYUTA_RELEASE_BASE (a local file server or an internal mirror).
+curl_dl() {
+  if printf '%s' "$RELEASE_BASE" | grep -q '^https://'; then
+    curl -fL --retry 3 --proto '=https' "$@"
+  else
+    curl -fL --retry 3 "$@"
+  fi
 }
 
 while [ $# -gt 0 ]; do
@@ -126,6 +140,30 @@ fi
 
 log "installing into $PREFIX"
 
+# Newest release tag of the repository, prereleases included. GitHub's `releases/latest` only
+# points at a full release and every Nayuta release is currently a prerelease, so the tag has to be
+# looked up: `gh` when present, the API next, and the releases Atom feed last (it has no rate
+# limit, and a bare curl one-liner cannot assume `gh` exists).
+latest_release_tag() {
+  local tag=""
+  if command -v gh >/dev/null 2>&1; then
+    tag="$(gh api "repos/$REPO/releases?per_page=1" --jq '.[0].tag_name' 2>/dev/null)" || tag=""
+  fi
+  if [ -z "$tag" ]; then
+    tag="$(curl -fsL --retry 3 \
+      -H 'Accept: application/vnd.github+json' -H 'User-Agent: nayuta-install' \
+      "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null |
+      sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)" || tag=""
+  fi
+  if [ -z "$tag" ]; then
+    tag="$(curl -fsL --retry 3 \
+      "${NAYUTA_RELEASES_PAGE:-https://github.com/$REPO}/releases.atom" 2>/dev/null |
+      sed -n 's|.*releases/tag/\([^"/]*\)".*|\1|p' | head -n 1)" || tag=""
+  fi
+  [ -n "$tag" ] || return 1
+  printf '%s\n' "$tag"
+}
+
 run() {
   if [ ${#ROOT_CMD[@]} -gt 0 ]; then
     "${ROOT_CMD[@]}" "$@"
@@ -151,15 +189,26 @@ else
   command -v curl >/dev/null 2>&1 || die "curl is required to download the release"
   command -v tar >/dev/null 2>&1 || die "tar is required to unpack the release"
 
+  # Resolve the release to download. `releases/latest` only ever points at a non-prerelease
+  # release, and every Nayuta release so far is a prerelease, so fall back to the newest release
+  # (prereleases included) when that 404s.
   if [ -n "$VERSION" ]; then
-    URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET_NAME"
+    URL="$RELEASE_BASE/download/$VERSION/$ASSET_NAME"
+    log "downloading $URL"
+    curl_dl -o "$TMP_DIR/$ASSET_NAME" "$URL" ||
+      die "download failed: $URL (is $VERSION a published release with $ASSET_NAME?)"
   else
-    URL="https://github.com/$REPO/releases/latest/download/$ASSET_NAME"
+    URL="$RELEASE_BASE/latest/download/$ASSET_NAME"
+    log "downloading $URL"
+    if ! curl_dl -o "$TMP_DIR/$ASSET_NAME" "$URL"; then
+      TAG="$(latest_release_tag)" || die "cannot find a release to download from $REPO"
+      URL="$RELEASE_BASE/download/$TAG/$ASSET_NAME"
+      log "no non-prerelease release named 'latest'; using $TAG"
+      log "downloading $URL"
+      curl_dl -o "$TMP_DIR/$ASSET_NAME" "$URL" ||
+        die "download failed: $URL (does $TAG ship $ASSET_NAME?)"
+    fi
   fi
-
-  log "downloading $URL"
-  curl -fL --retry 3 --proto '=https' -o "$TMP_DIR/$ASSET_NAME" "$URL" ||
-    die "download failed: $URL (is there a published release?)"
   tar -xzf "$TMP_DIR/$ASSET_NAME" -C "$TMP_DIR" || die "cannot unpack $ASSET_NAME"
   BUNDLE="$TMP_DIR/nayuta-linux-x64"
   [ -d "$BUNDLE" ] || die "unexpected archive layout: nayuta-linux-x64/ not found"

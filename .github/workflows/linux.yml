@@ -304,16 +304,15 @@ jobs:
           cargo build -p nayuta-daemon
           bash frontends/fcitx5/scripts/test_e2e.sh --build
 
-      - name: Package the tarball
+      - name: Check the tarball
         run: |
           set -euo pipefail
-          staging="$RUNNER_TEMP/tarball/nayuta-linux-x64"
-          rm -rf "$RUNNER_TEMP/tarball"
-          mkdir -p "$RUNNER_TEMP/tarball"
-          cp -a dist/nayuta-linux-x64 "$staging"
-          tar -C "$RUNNER_TEMP/tarball" --owner=0 --group=0 --numeric-owner \
-            -czf dist/nayuta-linux-x64.tar.gz nayuta-linux-x64
+          # build-bundle.sh writes the archive that the curl one-liner downloads.
           ls -lh dist/*.tar.gz dist/*.deb
+          tar -tzf dist/nayuta-linux-x64.tar.gz | grep -qx "nayuta-linux-x64/install.sh"
+          tar -tzf dist/nayuta-linux-x64.tar.gz | grep -qx "nayuta-linux-x64/bin/nayuta-daemon"
+          # The archive must contain the whole bundle, not a partial tree.
+          tar -tzf dist/nayuta-linux-x64.tar.gz | grep -q "nayuta-linux-x64/share/nayuta/assets/dict/lexicon.ndict"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
