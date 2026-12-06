@@ -315,7 +315,7 @@ apps = ["notepad.exe", "*steam*", 'C:\\Games\\game.exe']
 - `"nn"` + 次文字（母音または `y`）→ 先頭 `n` だけ `ん` にし残りを次音節へ（`konnichiha` → `こんにちは`）；それ以外は `"nn"` を `ん` にする。`"nn"` 単独は次文字待ち（`pending_display()` は `"ん"` を返す）。
 - `"n"` + 子音（母音でも `y` でもない）→ `ん`
 - 同一促音子音の連続（`n/x/l/y/w` 以外）→ `っ`
-- 最大 4 文字の最長一致テーブル（母音・各行・拗音・小書き `x`/`l`・`tch` 系・記号 `- . , ? ! [ ] / ~`・vim 風矢印 `zh/zj/zk/zl`）
+- 最大 4 文字の最長一致テーブル（母音・各行・拗音・小書き `x`/`l`・`tch` 系・記号 `- . , ? ! [ ] / ~`・vim 風矢印 `zh/zj/zk/zl`）。`c` 行は一般的な日本語 IME に合わせて `ca`→`か` / `ci`→`し` / `cu`→`く` / `ce`→`せ` / `co`→`こ` も持つ（`cha` / `cya` 系と併存し、`cco` は `っこ`）。
 - `backspace()`: `pending` が `"n"` / `"nn"` のときは 1 回で消去。それ以外は末尾 1 文字削除。
 - `flush()`: 確定・変換開始時に末尾の `"n"` / `"nn"` を `"ん"` に確定する。
 
@@ -346,7 +346,7 @@ apps = ["notepad.exe", "*steam*", 'C:\\Games\\game.exe']
    - 候補ウィンドウには `segments[focused_segment].candidates` を表示（`page_size = 9`）。
    - キー操作:
      - `Space` / `Down` / `PageDown`: フォーカス文節の次候補へ（循環）
-     - `Up` / `PageUp`: 前候補へ（循環）
+     - `Shift + Space` / `Up` / `PageUp`: 前候補へ（循環）
      - `1`..`9`: 該当候補を選択（単一文節なら即確定、複数文節なら `ambiguous_focus` 有効時は次の曖昧語へ進み、無ければ確定；無効時は次文節へ進み末尾で確定）
      - `Right` / `Left`（修飾なし）: フォーカス文節を右/左へ移動
      - `Shift + Right` / `Shift + Left`: フォーカス文節の区切りを 1 文字伸ばす / 縮める（`candidates_for` で候補引き直し）
