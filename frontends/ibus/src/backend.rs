@@ -6,7 +6,8 @@
 use std::time::{Duration, Instant};
 
 use nayuta_client::{ClientConfig, NayutaClient};
-use nayuta_proto::{KeyEvent, SessionId, UiUpdate};
+use nayuta_proto::keymap::Keymap;
+use nayuta_proto::{InputMode, KeyEvent, SessionId, UiUpdate};
 
 /// How long to wait before retrying a failed connection, so a missing daemon does not add a
 /// connection attempt to every single key press.
@@ -48,6 +49,15 @@ pub trait Backend {
 
     /// Resets the session.
     fn reset(&mut self, session: SessionId) -> Option<UiUpdate>;
+
+    /// Switches the session's input mode (半角/全角, 英数/かな …).
+    fn set_input_mode(&mut self, session: SessionId, mode: InputMode) -> Option<UiUpdate>;
+
+    /// The user's mode-key map (`NayutaConfig::keymap`), fetched from the daemon.
+    ///
+    /// The frontend never reads `config.toml` on its own: the daemon owns the file, sanitises it,
+    /// and is the only side that can be authoritative when the file changes.
+    fn keymap(&mut self) -> Option<Keymap>;
 }
 
 /// [`Backend`] backed by `nayuta-client`.
@@ -179,5 +189,13 @@ impl Backend for DaemonBackend {
 
     fn reset(&mut self, session: SessionId) -> Option<UiUpdate> {
         self.with_client(|client| client.reset(session))
+    }
+
+    fn set_input_mode(&mut self, session: SessionId, mode: InputMode) -> Option<UiUpdate> {
+        self.with_client(|client| client.set_input_mode(session, mode))
+    }
+
+    fn keymap(&mut self) -> Option<Keymap> {
+        self.with_client(|client| client.get_config().map(|config| config.keymap))
     }
 }

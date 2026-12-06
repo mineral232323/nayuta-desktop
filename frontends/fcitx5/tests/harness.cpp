@@ -401,6 +401,46 @@ int main(int argc, char *argv[]) {
             " commitCount=" + std::to_string(harness.commitCount));
   info("Commit: " + harness.lastCommit);
 
+  // --- 8. Mode keys: 半角/全角 commits, then typing goes to the app -------
+  // The addon resolves these through the shared keymap in nayuta-proto, so this also proves the
+  // C ABI round trip (`nayuta_client_keymap` / `nayuta_keymap_resolve`).
+  harness.resetInput();
+  harness.typeAscii("kyou");
+  check(harness.clientPreedit() == "きょう", "mode_setup_preedit",
+        "actual=" + quote(harness.clientPreedit()));
+  harness.clearCommits();
+  harness.sendKey(FcitxKey_Hiragana_Katakana);
+  check(harness.commitCount == 1 && harness.lastCommit == "きょう",
+        "half_width_full_width_commits_the_reading",
+        "commitCount=" + std::to_string(harness.commitCount) +
+            " actual=" + quote(harness.lastCommit));
+  check(harness.clientPreedit().empty(), "half_width_full_width_clears_preedit",
+        "actual=" + quote(harness.clientPreedit()));
+
+  // Direct input: the daemon passes every key through, so no preedit appears.
+  harness.clearCommits();
+  harness.typeAscii("ka");
+  check(harness.clientPreedit().empty(), "direct_input_does_not_compose",
+        "actual=" + quote(harness.clientPreedit()));
+  check(harness.commitCount == 0, "direct_input_commits_nothing",
+        "commitCount=" + std::to_string(harness.commitCount));
+  harness.sendKey(FcitxKey_space);
+  check(harness.clientPreedit().empty() && harness.candidates().empty(),
+        "direct_input_space_is_not_conversion");
+
+  // 英数 while already in direct input keeps it direct.
+  harness.sendKey(FcitxKey_Eisu_toggle);
+  harness.typeAscii("a");
+  check(harness.clientPreedit().empty(), "eisu_keeps_direct_input",
+        "actual=" + quote(harness.clientPreedit()));
+
+  // 半角/全角 again brings Japanese input back.
+  harness.sendKey(FcitxKey_Hiragana_Katakana);
+  harness.sendKey(FcitxKey_a);
+  check(harness.clientPreedit() == "あ", "toggle_back_to_japanese_composes",
+        "actual=" + quote(harness.clientPreedit()));
+  harness.sendKey(FcitxKey_Escape);
+
   // --- Cleanup ------------------------------------------------------------
   if (harness.ic != nullptr) {
     testfrontend->call<fcitx::ITestFrontend::destroyInputContext>(harness.uuid);
