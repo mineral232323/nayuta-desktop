@@ -3,6 +3,7 @@
 //! Kept OS-independent so all key-routing and `OnTestKeyDown` decisions can be thoroughly
 //! unit-tested on Linux as well as Windows.
 
+use nayuta_proto::keymap::{Action, Ctx, KeyName, Keymap, Resolution};
 use nayuta_proto::{KeyCode, KeyEvent, Modifiers};
 
 // Standard Windows Virtual-Key constants (matches `Win32::UI::Input::KeyboardAndMouse`).
@@ -33,15 +34,50 @@ pub const VK_OEM_AUTO: u16 = 0xF3; // JIS 半角/全角
 pub const VK_OEM_ENLW: u16 = 0xF4; // JIS 半角/全角
 pub const VK_OEM_COPY: u16 = 0xF2; // JIS カタカナ/ひらがな
 pub const VK_OEM_ATTN: u16 = 0xF0; // JIS 英数
+pub const VK_KANA: u16 = 0x15; // JIS かな (Hiragana/Katakana key)
 
-/// Whether this keystroke toggles Japanese input mode ON/OFF (半角/全角 or `Alt + ~`).
-pub fn is_ime_toggle_key(vk: u16, modifiers: Modifiers) -> bool {
-    if matches!(vk, VK_KANJI | VK_OEM_AUTO | VK_OEM_ENLW) && !modifiers.ctrl && !modifiers.super_key
-    {
-        return true;
+/// Windows virtual key → logical [`KeyName`] for the shared keymap.
+///
+/// The JIS mode keys collapse to one logical name each because their virtual key depends on the
+/// keyboard driver: 半角/全角 arrives as `VK_KANJI`, `VK_OEM_AUTO` or `VK_OEM_ENLW`, and かな as
+/// `VK_OEM_COPY` or `VK_KANA`. Everything else falls back to the translated character.
+pub fn key_name(vk: u16, translated_char: Option<char>) -> Option<KeyName> {
+    let name = match vk {
+        VK_KANJI | VK_OEM_AUTO | VK_OEM_ENLW => KeyName::ZenkakuHankaku,
+        VK_OEM_ATTN => KeyName::Eisu,
+        VK_OEM_COPY | VK_KANA => KeyName::Kana,
+        VK_CONVERT => KeyName::Henkan,
+        VK_NONCONVERT => KeyName::Muhenkan,
+        VK_SPACE => KeyName::Space,
+        VK_RETURN => KeyName::Enter,
+        VK_ESCAPE => KeyName::Escape,
+        VK_TAB => KeyName::Tab,
+        VK_BACK => KeyName::Backspace,
+        VK_DELETE => KeyName::Delete,
+        _ => KeyName::Char(translated_char.filter(|c| !c.is_control())?),
+    };
+    Some(name)
+}
+
+/// Resolves one keystroke against the mode-switch `keymap`.
+///
+/// Returns the action to perform when this key is a mode key, or `None` to let normal key routing
+/// decide. The keymap is consulted *before* the 「command modifiers belong to the application」
+/// rule in [`should_eat_key`], so an opt-in `Ctrl + Space` binding can be claimed.
+pub fn mode_action(
+    keymap: &Keymap,
+    vk: u16,
+    translated_char: Option<char>,
+    modifiers: Modifiers,
+    open: bool,
+    composing: bool,
+) -> Option<Action> {
+    let key = key_name(vk, translated_char)?;
+    let ctx = Ctx { open, composing };
+    match keymap.resolve(key, modifiers, ctx) {
+        Resolution::Consume(action) => Some(action),
+        Resolution::Pass => None,
     }
-    // US keyboard standard Japanese toggle: Alt + ` (~)
-    vk == VK_OEM_3 && modifiers.alt && !modifiers.ctrl && !modifiers.super_key
 }
 
 /// Translates a Windows virtual key + optional Unicode character (from `ToUnicodeEx`) into a
@@ -86,15 +122,26 @@ pub fn translate_vk(
 /// Whether `OnTestKeyDown` should claim `key` given the current open/composing state.
 ///
 /// This runs *without* mutating daemon state so `OnTestKeyDown` stays side-effect-free as
-/// required by TSF.
+/// required by TSF. `keymap` decides the mode keys first; the rest of the rule is unchanged —
+/// command shortcuts and, while the IME is closed, everything else go to the application.
 pub fn should_eat_key(
+    keymap: &Keymap,
     vk: u16,
     translated_char: Option<char>,
     modifiers: Modifiers,
     is_open: bool,
     is_composing: bool,
 ) -> bool {
-    if is_ime_toggle_key(vk, modifiers) {
+    if mode_action(
+        keymap,
+        vk,
+        translated_char,
+        modifiers,
+        is_open,
+        is_composing,
+    )
+    .is_some()
+    {
         return true;
     }
     if !is_open || modifiers.has_command() {
@@ -129,6 +176,15 @@ fn is_idle_romaji_starter(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nayuta_proto::keymap::Action;
+
+    fn default_keymap() -> Keymap {
+        Keymap::default()
+    }
+
+    fn eat(vk: u16, ch: Option<char>, modifiers: Modifiers, open: bool, composing: bool) -> bool {
+        should_eat_key(&default_keymap(), vk, ch, modifiers, open, composing)
+    }
 
     #[test]
     fn toggle_keys_are_recognized_in_both_open_and_closed_states() {
@@ -137,12 +193,142 @@ mod tests {
             alt: true,
             ..Modifiers::none()
         };
-        assert!(should_eat_key(VK_OEM_AUTO, None, plain, false, false));
-        assert!(should_eat_key(VK_OEM_ENLW, None, plain, true, false));
-        assert!(should_eat_key(VK_KANJI, None, plain, false, false));
-        assert!(should_eat_key(VK_OEM_3, Some('`'), alt, false, false));
-        // Plain backtick on US keyboard is NOT a toggle.
-        assert!(!is_ime_toggle_key(VK_OEM_3, plain));
+        assert!(eat(VK_OEM_AUTO, None, plain, false, false));
+        assert!(eat(VK_OEM_ENLW, None, plain, true, false));
+        assert!(eat(VK_KANJI, None, plain, false, false));
+        // `Alt + `~`` only carries a character when `ToUnicodeEx` produced one.
+        assert!(eat(VK_OEM_3, Some('`'), alt, false, false));
+        // Plain backtick on a US keyboard is NOT a toggle.
+        assert!(!eat(VK_OEM_3, Some('`'), plain, false, false));
+    }
+
+    #[test]
+    fn mode_keys_map_to_logical_names_dispatched_by_the_shared_keymap() {
+        let plain = Modifiers::none();
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::none()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let keymap = default_keymap();
+
+        // 半角/全角 is one logical key, whichever VK the keyboard driver reports.
+        for vk in [VK_KANJI, VK_OEM_AUTO, VK_OEM_ENLW] {
+            assert_eq!(
+                key_name(vk, None),
+                Some(KeyName::ZenkakuHankaku),
+                "vk={vk:#x}"
+            );
+            assert_eq!(
+                mode_action(&keymap, vk, None, plain, true, false),
+                Some(Action::ToggleOpen),
+                "vk={vk:#x}"
+            );
+        }
+        assert_eq!(
+            mode_action(&keymap, VK_OEM_3, Some('`'), alt, true, false),
+            Some(Action::ToggleOpen)
+        );
+
+        // 英数 closes, かな opens (both the OEM key and the JIS かな key).
+        assert_eq!(
+            mode_action(&keymap, VK_OEM_ATTN, None, plain, true, false),
+            Some(Action::ToAlphanumeric)
+        );
+        assert_eq!(
+            mode_action(&keymap, VK_OEM_COPY, None, plain, false, false),
+            Some(Action::ToHiragana)
+        );
+        assert_eq!(
+            mode_action(&keymap, VK_KANA, None, plain, false, false),
+            Some(Action::ToHiragana)
+        );
+
+        // Ctrl / Super must never be swallowed by a *default* mode key (Ctrl+KANA, ...).
+        for vk in [
+            VK_KANJI,
+            VK_OEM_AUTO,
+            VK_OEM_ENLW,
+            VK_OEM_ATTN,
+            VK_OEM_COPY,
+            VK_KANA,
+        ] {
+            assert_eq!(
+                mode_action(&keymap, vk, None, ctrl, true, false),
+                None,
+                "vk={vk:#x}"
+            );
+            assert!(!eat(vk, None, ctrl, true, false), "vk={vk:#x}");
+        }
+        assert_eq!(
+            mode_action(
+                &keymap,
+                VK_OEM_3,
+                Some('`'),
+                Modifiers { ctrl: true, ..alt },
+                true,
+                false
+            ),
+            None
+        );
+
+        // Ordinary typing keys are not mode keys.
+        assert_eq!(
+            mode_action(&keymap, VK_SPACE, Some(' '), plain, true, false),
+            None
+        );
+        assert_eq!(
+            mode_action(&keymap, 0x41, Some('a'), plain, true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_user_binding_can_claim_ctrl_space() {
+        let mut keymap = default_keymap();
+        keymap.bindings.insert(
+            0,
+            nayuta_proto::keymap::Binding {
+                chord: nayuta_proto::keymap::Chord::ctrl(KeyName::Space),
+                action: Action::ToggleOpen,
+            },
+        );
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        // Claimed when bound, and only then: this is the P1 guarantee that moved the decision out
+        // of `should_eat_key`'s blanket `has_command()` early return.
+        assert!(should_eat_key(
+            &keymap,
+            VK_SPACE,
+            Some(' '),
+            ctrl,
+            false,
+            false
+        ));
+        assert!(!should_eat_key(
+            &default_keymap(),
+            VK_SPACE,
+            Some(' '),
+            ctrl,
+            false,
+            false
+        ));
+        // Plain Space is never claimed, bound or not.
+        assert!(!should_eat_key(
+            &keymap,
+            VK_SPACE,
+            Some(' '),
+            Modifiers::none(),
+            true,
+            false
+        ));
+        // Other Ctrl chords stay with the application.
+        assert!(!should_eat_key(&keymap, 0x43, Some('c'), ctrl, true, true));
     }
 
     #[test]
@@ -157,23 +343,23 @@ mod tests {
             ..Modifiers::none()
         };
 
-        assert!(should_eat_key(0x41, Some('a'), plain, true, false));
-        assert!(should_eat_key(0x52, Some('R'), shift, true, false));
-        assert!(should_eat_key(0xBC, Some(','), plain, true, false));
+        assert!(eat(0x41, Some('a'), plain, true, false));
+        assert!(eat(0x52, Some('R'), shift, true, false));
+        assert!(eat(0xBC, Some(','), plain, true, false));
 
         // Digits, Space, Enter, Backspace, Escape pass through when idle.
-        assert!(!should_eat_key(0x31, Some('1'), plain, true, false));
-        assert!(!should_eat_key(VK_SPACE, Some(' '), plain, true, false));
-        assert!(!should_eat_key(VK_RETURN, None, plain, true, false));
-        assert!(!should_eat_key(VK_BACK, None, plain, true, false));
-        assert!(!should_eat_key(VK_ESCAPE, None, plain, true, false));
+        assert!(!eat(0x31, Some('1'), plain, true, false));
+        assert!(!eat(VK_SPACE, Some(' '), plain, true, false));
+        assert!(!eat(VK_RETURN, None, plain, true, false));
+        assert!(!eat(VK_BACK, None, plain, true, false));
+        assert!(!eat(VK_ESCAPE, None, plain, true, false));
 
         // Command shortcuts (Ctrl+C, Ctrl+A) always pass through.
-        assert!(!should_eat_key(0x43, Some('c'), ctrl, true, false));
-        assert!(!should_eat_key(0x43, Some('c'), ctrl, true, true));
+        assert!(!eat(0x43, Some('c'), ctrl, true, false));
+        assert!(!eat(0x43, Some('c'), ctrl, true, true));
 
         // When IME is closed, even letters pass through.
-        assert!(!should_eat_key(0x41, Some('a'), plain, false, false));
+        assert!(!eat(0x41, Some('a'), plain, false, false));
     }
 
     #[test]
@@ -200,9 +386,9 @@ mod tests {
             VK_CONVERT,
             VK_NONCONVERT,
         ] {
-            assert!(should_eat_key(vk, None, plain, true, true), "vk={vk:#x}");
+            assert!(eat(vk, None, plain, true, true), "vk={vk:#x}");
         }
-        assert!(should_eat_key(VK_RETURN, None, shift, true, true));
+        assert!(eat(VK_RETURN, None, shift, true, true));
         assert_eq!(
             translate_vk(VK_F6, None, plain),
             Some(KeyEvent::plain(KeyCode::F6))

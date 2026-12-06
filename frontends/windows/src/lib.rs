@@ -14,8 +14,10 @@
 
 #![deny(missing_debug_implementations)]
 
+pub mod app_filter;
 pub mod client;
 pub mod guids;
+pub mod keymap_cache;
 pub mod keys;
 pub mod layout;
 pub mod text;
