@@ -254,7 +254,16 @@ fn user_dictionary_round_trips_through_the_daemon() {
     assert!(entries.iter().any(|(reading, surface)| {
         reading == "きょう" && surface == "今日"
     }));
+    let exported = client.user_dict_export().unwrap();
+    assert!(exported.contains("きょう\t今日"));
+    client.user_dict_clear().unwrap();
+    assert!(client.user_dict_list().unwrap().is_empty());
+    assert_eq!(client.user_dict_import(&exported).unwrap(), 1);
+    assert_eq!(client.user_dict_list().unwrap().len(), 1);
     assert!(fixture.data.join("user_dict.tsv").is_file());
+
+    let learner_json = client.learning_export().unwrap();
+    assert_eq!(client.learning_import(&learner_json).unwrap(), 0);
 
     handle.shutdown();
     handle.join();

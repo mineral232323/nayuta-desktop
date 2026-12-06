@@ -105,6 +105,14 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Export or import online-learning weights (`online_learner.json`).
+    Learning {
+        #[command(subcommand)]
+        action: LearningAction,
+        /// Socket path (defaults to `NAYUTA_SOCKET_PATH` or the per-user desktop path).
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+    },
     /// Check GitHub Releases for a newer version and optionally install it.
     Update {
         /// Check for updates without downloading or installing anything (default when `--apply` is unset).
@@ -155,6 +163,36 @@ enum UserDictAction {
     },
     /// List every user dictionary entry.
     List,
+    /// Export the user dictionary as TSV (`reading\tsurface`).
+    Export {
+        /// Write to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Import `reading\tsurface` TSV entries from a file.
+    Import {
+        /// Path to the TSV file.
+        file: PathBuf,
+    },
+    /// Remove every entry from the user dictionary.
+    Clear,
+}
+
+#[derive(Debug, Subcommand)]
+enum LearningAction {
+    /// Export `online_learner.json`.
+    Export {
+        /// Write to a file instead of stdout.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Import `online_learner.json` from a file.
+    Import {
+        /// Path to the JSON file.
+        file: PathBuf,
+    },
+    /// Reset online-learning weights to zero.
+    Reset,
 }
 
 #[derive(Debug, Subcommand)]
@@ -170,7 +208,8 @@ enum ConfigAction {
     /// Update one configuration key and persist to `config.toml`.
     Set {
         /// Key (`live_conversion`, `live_conversion_ms`, `shift_latin`, `auto_english`,
-        /// `auto_return_to_japanese`, `online_learning`, `ambiguous_focus`,
+        /// `auto_return_to_japanese`, `online_learning`, `auto_user_dict`,
+        /// `english_conversion`, `surface_refiner`, `ambiguous_focus`,
         /// `live_ambiguous_candidates`, `auto_update_check`, `include_prereleases`,
         /// `intra_threads`).
         key: String,
@@ -546,6 +585,29 @@ fn cmd_user_dict(action: UserDictAction, socket: Option<PathBuf>) -> Result<(), 
                 println!("{reading}\t{surface}");
             }
         }
+        UserDictAction::Export { output } => {
+            let tsv = client.user_dict_export().map_err(|e| e.to_string())?;
+            write_or_print(output, &tsv)?;
+        }
+        UserDictAction::Import { file } => {
+            let tsv = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let added = client.user_dict_import(&tsv).map_err(|e| e.to_string())?;
+            println!("imported {added} new user dictionary entries");
+        }
+        UserDictAction::Clear => {
+            client.user_dict_clear().map_err(|e| e.to_string())?;
+            println!("user dictionary cleared");
+        }
+    }
+    Ok(())
+}
+
+fn write_or_print(output: Option<PathBuf>, text: &str) -> Result<(), String> {
+    if let Some(path) = output {
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        println!("wrote {}", path.display());
+    } else {
+        print!("{text}");
     }
     Ok(())
 }
@@ -580,6 +642,9 @@ fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), Strin
                 println!("auto_english:              {}", cfg.auto_english.as_str());
                 println!("auto_return_to_japanese:   {}", cfg.auto_return_to_japanese);
                 println!("online_learning:           {}", cfg.online_learning);
+                println!("auto_user_dict:            {}", cfg.auto_user_dict);
+                println!("english_conversion:        {}", cfg.english_conversion);
+                println!("surface_refiner:           {}", cfg.surface_refiner);
                 println!("ambiguous_focus:           {}", cfg.ambiguous_focus);
                 println!("live_ambiguous_candidates: {}", cfg.live_ambiguous_candidates);
                 println!("auto_update_check:         {}", cfg.auto_update_check);
@@ -607,6 +672,9 @@ fn cmd_config(action: ConfigAction, socket: Option<PathBuf>) -> Result<(), Strin
                 }
                 "auto_return_to_japanese" => cfg.auto_return_to_japanese = parse_bool(&value)?,
                 "online_learning" => cfg.online_learning = parse_bool(&value)?,
+                "auto_user_dict" => cfg.auto_user_dict = parse_bool(&value)?,
+                "english_conversion" => cfg.english_conversion = parse_bool(&value)?,
+                "surface_refiner" => cfg.surface_refiner = parse_bool(&value)?,
                 "ambiguous_focus" => cfg.ambiguous_focus = parse_bool(&value)?,
                 "live_ambiguous_candidates" => cfg.live_ambiguous_candidates = parse_bool(&value)?,
                 "auto_update_check" => cfg.auto_update_check = parse_bool(&value)?,
@@ -635,6 +703,31 @@ fn cmd_reset_learning(socket: Option<PathBuf>) -> Result<(), String> {
     let mut client = daemon_client(socket)?;
     client.reset_learning().map_err(|e| e.to_string())?;
     println!("online learning weights reset");
+    Ok(())
+}
+
+fn cmd_learning(action: LearningAction, socket: Option<PathBuf>) -> Result<(), String> {
+    let mut client = daemon_client(socket)?;
+    match action {
+        LearningAction::Export { output } => {
+            let json = client.learning_export().map_err(|e| e.to_string())?;
+            let formatted = if json.ends_with('\n') {
+                json
+            } else {
+                format!("{json}\n")
+            };
+            write_or_print(output, &formatted)?;
+        }
+        LearningAction::Import { file } => {
+            let json = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let updates = client.learning_import(&json).map_err(|e| e.to_string())?;
+            println!("imported online learner state (updateCount = {updates})");
+        }
+        LearningAction::Reset => {
+            client.reset_learning().map_err(|e| e.to_string())?;
+            println!("online learning weights reset");
+        }
+    }
     Ok(())
 }
 
@@ -732,6 +825,7 @@ fn main() {
         Command::UserDict { action, socket } => cmd_user_dict(action, socket),
         Command::Config { action, socket } => cmd_config(action, socket),
         Command::ResetLearning { socket } => cmd_reset_learning(socket),
+        Command::Learning { action, socket } => cmd_learning(action, socket),
         Command::Update {
             check,
             apply,

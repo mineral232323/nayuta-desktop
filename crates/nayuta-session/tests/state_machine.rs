@@ -25,6 +25,7 @@ struct MockConverter {
     sentences: HashMap<String, Vec<String>>,
     english_words: Option<EnglishWordList>,
     learned: Mutex<Vec<Learned>>,
+    remembered: Mutex<Vec<(String, String)>>,
 }
 
 impl MockConverter {
@@ -49,6 +50,10 @@ impl MockConverter {
 
     fn learned(&self) -> Vec<Learned> {
         self.learned.lock().unwrap().clone()
+    }
+
+    fn remembered(&self) -> Vec<(String, String)> {
+        self.remembered.lock().unwrap().clone()
     }
 }
 
@@ -130,6 +135,13 @@ impl Converter for MockConverter {
         self.english_words
             .as_ref()
             .is_some_and(|list| list.has_prefix(prefix))
+    }
+
+    fn remember_user_entry(&self, reading: &str, surface: &str) {
+        self.remembered
+            .lock()
+            .unwrap()
+            .push((reading.to_string(), surface.to_string()));
     }
 }
 
@@ -1367,4 +1379,131 @@ fn live_ambiguous_candidates_shows_candidates_only_when_ambiguous() {
     assert_eq!(picked.commit_text.as_deref(), Some("今日葉"));
     assert_eq!(session.state(), SessionState::Idle);
     assert_eq!(ambiguous.learned().len(), 2);
+}
+
+#[test]
+fn auto_user_dict_remembers_only_manually_edited_segments() {
+    let converter = MockConverter::with_segments(
+        "あらいさん",
+        vec![
+            (3, vec!["新井".to_string(), "アライ".to_string()], true),
+            (2, vec!["さん".to_string(), "三".to_string()], false),
+        ],
+    );
+    let mut session = session();
+
+    // Committing directly without changing any candidate does not write to user_dict.
+    type_text(&mut session, "araisan", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    let plain = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(plain.commit_text.as_deref(), Some("新井さん"));
+    assert!(converter.remembered().is_empty());
+
+    // Cycling segment 0 to "アライ" and committing remembers only ("あらい", "アライ").
+    type_text(&mut session, "araisan", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    let edited = send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(edited.commit_text.as_deref(), Some("アライさん"));
+    assert_eq!(
+        converter.remembered(),
+        vec![("あらい".to_string(), "アライ".to_string())]
+    );
+
+    // Disabling auto_user_dict stops recording manual edits.
+    session.set_auto_user_dict(false);
+    type_text(&mut session, "araisan", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Enter), &converter, READY);
+    assert_eq!(converter.remembered().len(), 1);
+}
+
+#[test]
+fn resizing_segment_resplits_remaining_tail_with_prefix_context() {
+    let mut converter = MockConverter::with_segments(
+        "きょうはあめ",
+        vec![
+            (3, vec!["今日".to_string()], false),
+            (3, vec!["はあめ".to_string()], false),
+        ],
+    );
+    converter
+        .candidates
+        .insert("きょ".to_string(), vec!["虚".to_string()]);
+    converter.segmentations.insert(
+        "うはあめ".to_string(),
+        vec![
+            (2, vec!["うは".to_string()], false),
+            (2, vec!["雨".to_string(), "飴".to_string()], true),
+        ],
+    );
+
+    let mut session = session();
+    type_text(&mut session, "kyouhaame", &converter, READY);
+    send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
+    assert_eq!(session.segments().len(), 2);
+
+    // Shrinking segment 0 ("きょう" -> "きょ") re-splits the remaining "うはあめ" into two segments.
+    let update = send_with_shift(&mut session, KeyCode::Left, true, &converter);
+    assert_eq!(session.segments().len(), 3);
+    assert_eq!((session.segments()[0].start, session.segments()[0].end), (0, 2));
+    assert_eq!((session.segments()[1].start, session.segments()[1].end), (2, 4));
+    assert_eq!((session.segments()[2].start, session.segments()[2].end), (4, 6));
+    assert_eq!(span_texts(&update), vec!["虚", "うは", "雨"]);
+    assert!(session.segments()[2].ambiguous);
+}
+
+#[test]
+fn composing_cursor_moves_and_edits_in_the_middle() {
+    let converter = MockConverter::default();
+    let mut session = session();
+
+    type_text(&mut session, "kyouha", &converter, READY);
+    assert_eq!(session.reading(), "きょうは");
+    assert_eq!(session.composing_cursor(), 4);
+
+    // Move cursor left twice to position 2 ("きょ|うは").
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Left), &converter, READY);
+    assert_eq!(u.preedit_cursor, Some(3));
+    assert_eq!(u.live_convert_after_ms, None);
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Left), &converter, READY);
+    assert_eq!(session.composing_cursor(), 2);
+    assert_eq!(u.preedit_cursor, Some(2));
+    assert_eq!(u.live_convert_after_ms, None);
+
+    // Insert "な" at position 2 ("きょな|うは").
+    let u = type_text(&mut session, "na", &converter, READY);
+    assert_eq!(session.reading(), "きょなうは");
+    assert_eq!(session.composing_cursor(), 3);
+    assert_eq!(u.preedit_cursor, Some(3));
+    assert_eq!(u.live_convert_after_ms, None);
+
+    // Pending "n" displays as "n" at the cursor ("きょなn|うは").
+    let u = send(&mut session, KeyEvent::ch('n'), &converter, READY);
+    assert_eq!(span_texts(&u), vec!["きょなnうは"]);
+    assert_eq!(u.preedit_cursor, Some(4));
+
+    // First Backspace removes pending "n", second removes "な".
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert_eq!(span_texts(&u), vec!["きょなうは"]);
+    assert_eq!(u.preedit_cursor, Some(3));
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Backspace), &converter, READY);
+    assert_eq!(session.reading(), "きょうは");
+    assert_eq!(session.composing_cursor(), 2);
+    assert_eq!(u.preedit_cursor, Some(2));
+
+    // Delete removes the character after the cursor ("う").
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Delete), &converter, READY);
+    assert_eq!(session.reading(), "きょは");
+    assert_eq!(session.composing_cursor(), 2);
+    assert_eq!(u.preedit_cursor, Some(2));
+
+    // Home / End move to 0 and end of reading.
+    let u = send(&mut session, KeyEvent::plain(KeyCode::Home), &converter, READY);
+    assert_eq!(session.composing_cursor(), 0);
+    assert_eq!(u.preedit_cursor, Some(0));
+    let u = send(&mut session, KeyEvent::plain(KeyCode::End), &converter, READY);
+    assert_eq!(session.composing_cursor(), 3);
+    assert_eq!(u.preedit_cursor, None);
 }

@@ -50,6 +50,14 @@ pub fn surrounding_from_utf16(units: &[u16]) -> String {
 /// Flattens daemon [`PreeditSpan`]s into a single UTF-16 buffer with per-span UTF-16 offsets and
 /// caret location.
 pub fn flatten_preedit(spans: &[PreeditSpan]) -> FlattenedPreedit {
+    flatten_preedit_with_cursor(spans, None)
+}
+
+/// Flattens daemon [`PreeditSpan`]s into UTF-16, honoring an explicit character caret offset.
+pub fn flatten_preedit_with_cursor(
+    spans: &[PreeditSpan],
+    preedit_cursor: Option<usize>,
+) -> FlattenedPreedit {
     let mut utf16 = Vec::new();
     let mut out_spans = Vec::with_capacity(spans.len());
     let mut cursor_utf16 = None;
@@ -71,10 +79,30 @@ pub fn flatten_preedit(spans: &[PreeditSpan]) -> FlattenedPreedit {
     }
 
     let total = utf16.len() as i32;
+    let resolved_cursor = match preedit_cursor {
+        Some(char_pos) => {
+            let mut units = 0i32;
+            let mut remaining = char_pos;
+            for span in spans {
+                for ch in span.text.chars() {
+                    if remaining == 0 {
+                        break;
+                    }
+                    units += ch.len_utf16() as i32;
+                    remaining -= 1;
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            units
+        }
+        None => cursor_utf16.unwrap_or(total),
+    };
     FlattenedPreedit {
         utf16,
         spans: out_spans,
-        cursor_utf16: cursor_utf16.unwrap_or(total),
+        cursor_utf16: resolved_cursor,
     }
 }
 
@@ -112,6 +140,17 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(flat.cursor_utf16, 3);
+    }
+
+    #[test]
+    fn flatten_preedit_with_cursor_uses_utf16_offset_for_explicit_cursor() {
+        let spans = vec![PreeditSpan {
+            text: "😀きょは".to_string(),
+            style: PreeditStyle::Underline,
+        }];
+        // Cursor at char index 2 (after "😀き"): 2 + 1 = 3 UTF-16 units.
+        let flat = flatten_preedit_with_cursor(&spans, Some(2));
         assert_eq!(flat.cursor_utf16, 3);
     }
 

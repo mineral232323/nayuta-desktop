@@ -83,6 +83,12 @@ pub struct NayutaConfig {
     pub ambiguous_focus: bool,
     /// Automatically show candidates for the first ambiguous segment after live conversion.
     pub live_ambiguous_candidates: bool,
+    /// Automatically add manually selected segment candidates to the user dictionary on commit.
+    pub auto_user_dict: bool,
+    /// Include English surface suggestions from `dict/english.tsv` during conversion.
+    pub english_conversion: bool,
+    /// Enable the stage-2 surface refiner reranker (`model/surface_refiner.onnx`).
+    pub surface_refiner: bool,
     /// Check GitHub Releases for newer versions when opening the settings app.
     pub auto_update_check: bool,
     /// Include GitHub pre-releases (e.g. `v0.1.x-pre`) when checking for updates.
@@ -113,6 +119,9 @@ impl Default for NayutaConfig {
             online_learning: true,
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
+            auto_user_dict: true,
+            english_conversion: true,
+            surface_refiner: true,
             auto_update_check: true,
             include_prereleases: true,
             intra_threads: DEFAULT_INTRA_THREADS,
@@ -362,6 +371,9 @@ ctrl = true
         let defaults = NayutaConfig::default();
         assert!(defaults.ambiguous_focus);
         assert!(!defaults.live_ambiguous_candidates);
+        assert!(defaults.auto_user_dict);
+        assert!(defaults.english_conversion);
+        assert!(defaults.surface_refiner);
         assert!(defaults.auto_update_check);
         assert!(defaults.include_prereleases);
 
@@ -369,12 +381,18 @@ ctrl = true
         let legacy: NayutaConfig = toml::from_str("live_conversion = true\n").expect("parse");
         assert!(legacy.ambiguous_focus);
         assert!(!legacy.live_ambiguous_candidates);
+        assert!(legacy.auto_user_dict);
+        assert!(legacy.english_conversion);
+        assert!(legacy.surface_refiner);
         assert!(legacy.auto_update_check);
         assert!(legacy.include_prereleases);
 
         let custom = NayutaConfig {
             ambiguous_focus: false,
             live_ambiguous_candidates: true,
+            auto_user_dict: false,
+            english_conversion: false,
+            surface_refiner: false,
             auto_update_check: false,
             include_prereleases: false,
             ..NayutaConfig::default()
@@ -383,6 +401,9 @@ ctrl = true
         let reparsed: NayutaConfig = toml::from_str(&toml_text).expect("toml parse");
         assert!(!reparsed.ambiguous_focus);
         assert!(reparsed.live_ambiguous_candidates);
+        assert!(!reparsed.auto_user_dict);
+        assert!(!reparsed.english_conversion);
+        assert!(!reparsed.surface_refiner);
         assert!(!reparsed.auto_update_check);
         assert!(!reparsed.include_prereleases);
     }

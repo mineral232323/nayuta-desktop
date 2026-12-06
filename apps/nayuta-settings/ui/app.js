@@ -15,6 +15,9 @@
       online_learning: true,
       ambiguous_focus: true,
       live_ambiguous_candidates: false,
+      auto_user_dict: true,
+      english_conversion: true,
+      surface_refiner: true,
       auto_update_check: true,
       include_prereleases: true,
       intra_threads: 2,
@@ -419,6 +422,9 @@
     $("opt-auto-update-check").checked = c.auto_update_check !== false;
     $("opt-include-prereleases").checked = c.include_prereleases !== false;
 
+    $("opt-english-conversion").checked = c.english_conversion !== false;
+    $("opt-surface-refiner").checked = c.surface_refiner !== false;
+    $("opt-auto-user-dict").checked = c.auto_user_dict !== false;
     $("opt-online-learning").checked = !!c.online_learning;
     $("opt-intra-threads").value = c.intra_threads;
     $("btn-restart-for-threads").hidden =
@@ -671,6 +677,21 @@
     scheduleSave(true);
   });
 
+  $("opt-auto-user-dict").addEventListener("change", (e) => {
+    state.config.auto_user_dict = e.target.checked;
+    scheduleSave(true);
+  });
+
+  $("opt-english-conversion").addEventListener("change", (e) => {
+    state.config.english_conversion = e.target.checked;
+    scheduleSave(true);
+  });
+
+  $("opt-surface-refiner").addEventListener("change", (e) => {
+    state.config.surface_refiner = e.target.checked;
+    scheduleSave(true);
+  });
+
   $("opt-ambiguous-focus").addEventListener("change", (e) => {
     state.config.ambiguous_focus = e.target.checked;
     scheduleSave(true);
@@ -864,6 +885,35 @@
     }
   });
 
+  $("btn-export-learning").addEventListener("click", async () => {
+    try {
+      const path = await invoke("learning_export");
+      showToast(`学習データを書き出しました: ${path}`);
+    } catch (err) {
+      if (String(err) !== "キャンセルしました") {
+        showToast(`エクスポートエラー: ${err}`, true);
+      }
+    }
+  });
+
+  $("btn-import-learning").addEventListener("click", () => {
+    $("file-import-learning").click();
+  });
+
+  $("file-import-learning").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const json = await file.text();
+      const updates = await invoke("learning_import", { json });
+      showToast(`学習データを読み込みました（学習回数: ${updates} 回）`);
+      await loadState(true);
+    } catch (err) {
+      showToast(`インポートエラー: ${err}`, true);
+    }
+  });
+
   $("btn-clear-scratch").addEventListener("click", () => {
     $("scratchpad").value = "";
     $("scratchpad").focus();
@@ -977,6 +1027,63 @@
   });
 
   $("dict-search").addEventListener("input", renderDict);
+
+  function setDictClearConfirmVisible(visible) {
+    $("btn-clear-dict").hidden = visible;
+    $("btn-clear-dict-confirm").hidden = !visible;
+    $("btn-clear-dict-cancel").hidden = !visible;
+  }
+
+  $("btn-clear-dict").addEventListener("click", () => setDictClearConfirmVisible(true));
+  $("btn-clear-dict-cancel").addEventListener("click", () => setDictClearConfirmVisible(false));
+  $("btn-clear-dict-confirm").addEventListener("click", async () => {
+    setDictClearConfirmVisible(false);
+    try {
+      state.user_dict = await invoke("user_dict_clear");
+      if (state.status) {
+        state.status.user_dict_entries = 0;
+      }
+      renderDict();
+      renderStatus();
+      showToast("ユーザー辞書をすべて削除しました");
+    } catch (err) {
+      showToast(`全削除エラー: ${err}`, true);
+    }
+  });
+
+  $("btn-export-dict").addEventListener("click", async () => {
+    try {
+      const path = await invoke("user_dict_export");
+      showToast(`ユーザー辞書を書き出しました: ${path}`);
+    } catch (err) {
+      if (String(err) !== "キャンセルしました") {
+        showToast(`エクスポートエラー: ${err}`, true);
+      }
+    }
+  });
+
+  $("btn-import-dict").addEventListener("click", () => {
+    $("file-import-dict").click();
+  });
+
+  $("file-import-dict").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const tsv = await file.text();
+      const [added, list] = await invoke("user_dict_import", { tsv });
+      state.user_dict = list;
+      if (state.status) {
+        state.status.user_dict_entries = list.length;
+      }
+      renderDict();
+      renderStatus();
+      showToast(`${added} 件の単語をインポートしました`);
+    } catch (err) {
+      showToast(`インポートエラー: ${err}`, true);
+    }
+  });
 
   // Daemon refresh / restart
   async function handleRestart() {

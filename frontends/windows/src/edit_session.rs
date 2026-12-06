@@ -274,7 +274,10 @@ impl RenderEditSession {
     }
 
     fn render_preedit(&self, ec: u32, composition: Option<&ITfComposition>) -> Result<()> {
-        let flat = text::flatten_preedit(&self.update.preedit);
+        let flat = text::flatten_preedit_with_cursor(
+            &self.update.preedit,
+            self.update.preedit_cursor,
+        );
         let composition = match composition {
             Some(composition) => composition.clone(),
             None => self.start_composition(ec)?,

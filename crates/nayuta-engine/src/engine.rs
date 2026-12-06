@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 
 use crate::assets::{resolve_assets_dir, resolve_data_dir};
@@ -55,6 +56,9 @@ pub trait Converter: Send + Sync {
     fn has_english_prefix(&self, _prefix: &str) -> bool {
         false
     }
+
+    /// Remembers a manually chosen `(reading, surface)` in the user dictionary.
+    fn remember_user_entry(&self, _reading: &str, _surface: &str) {}
 }
 
 /// Configuration for [`NayutaEngine`].
@@ -126,11 +130,13 @@ pub struct NayutaEngine {
     dictionary: Dictionary,
     bigram: Option<BigramLM>,
     english: Option<EnglishLexicon>,
+    english_runtime_enabled: AtomicBool,
     english_words: RwLock<EnglishWordList>,
     user_dict: Mutex<UserDictionary>,
     vocab: CharVocab,
     scorer: Option<BertScorer>,
     refiner: Option<SurfaceRefiner>,
+    refiner_runtime_enabled: AtomicBool,
     learner: Mutex<Option<OnlineLearner>>,
     assets_dir: PathBuf,
     data_dir: PathBuf,
@@ -244,11 +250,13 @@ impl NayutaEngine {
         Ok(NayutaEngine {
             dictionary,
             bigram,
+            english_runtime_enabled: AtomicBool::new(english.is_some()),
             english,
             english_words: RwLock::new(english_words),
             user_dict: Mutex::new(user_dict),
             vocab,
             scorer,
+            refiner_runtime_enabled: AtomicBool::new(refiner.is_some()),
             refiner,
             learner: Mutex::new(learner),
             assets_dir,
@@ -274,6 +282,28 @@ impl NayutaEngine {
     /// Whether `model/surface_refiner.onnx` was loaded.
     pub fn has_refiner(&self) -> bool {
         self.refiner.is_some()
+    }
+
+    /// Enables or disables `dict/english.tsv` suggestions during Japanese conversion at runtime.
+    pub fn set_english_enabled(&self, enabled: bool) {
+        self.english_runtime_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether `dict/english.tsv` suggestions are currently active.
+    pub fn is_english_enabled(&self) -> bool {
+        self.english.is_some() && self.english_runtime_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables stage-2 `SurfaceRefiner` reranking at runtime.
+    pub fn set_surface_refiner_enabled(&self, enabled: bool) {
+        self.refiner_runtime_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether stage-2 `SurfaceRefiner` reranking is currently active.
+    pub fn is_surface_refiner_enabled(&self) -> bool {
+        self.refiner.is_some() && self.refiner_runtime_enabled.load(Ordering::Relaxed)
     }
 
     /// Number of applied online-learning updates.
@@ -348,12 +378,45 @@ impl NayutaEngine {
         dict.save()
     }
 
+    /// Exports the user dictionary as `reading\tsurface\n` TSV text.
+    pub fn export_user_dict_tsv(&self) -> String {
+        self.lock_user_dict().to_tsv()
+    }
+
     /// Resets the online-learning weights.
     pub fn reset_online_learning(&self) -> Result<()> {
         if let Some(learner) = self.lock_learner().as_mut() {
             learner.reset()?;
         }
         Ok(())
+    }
+
+    /// Exports the online-learning JSON state (matching the Android export format).
+    pub fn export_online_learning_json(&self) -> Result<String> {
+        let guard = self.lock_learner();
+        if let Some(learner) = guard.as_ref() {
+            return Ok(learner.to_json());
+        }
+        let path = self.data_dir.join("online_learner.json");
+        let hidden = self.scorer.as_ref().map(BertScorer::hidden).unwrap_or(384);
+        Ok(OnlineLearner::load(path, hidden).to_json())
+    }
+
+    /// Imports an online-learning JSON document, persists it, and returns the new update count.
+    pub fn import_online_learning_json(&self, json: &str) -> Result<u64> {
+        let mut guard = self.lock_learner();
+        let Some(learner) = guard.as_mut() else {
+            return Err(EngineError::other(
+                "online learner is unavailable (scorer not loaded or disabled)",
+            ));
+        };
+        if !learner.import_json(json) {
+            return Err(EngineError::other(
+                "invalid online learner JSON (type or hidden dimension mismatch)",
+            ));
+        }
+        learner.save()?;
+        Ok(learner.update_count())
     }
 
     /// Number of words in the active English word list.
@@ -540,7 +603,11 @@ impl NayutaEngine {
         }
 
         let stage1 = rerank_scored(&paths, &logp, lm, BETA, USER_COST, WORST_LOGPROB);
-        let Some(refiner) = self.refiner.as_ref() else {
+        let Some(refiner) = self
+            .refiner
+            .as_ref()
+            .filter(|_| self.refiner_runtime_enabled.load(Ordering::Relaxed))
+        else {
             return Ok(RankedPaths {
                 paths: stage1.into_iter().map(|(_, path)| path).collect(),
                 logp: Some(logp),
@@ -710,11 +777,13 @@ impl Converter for NayutaEngine {
                 out.push(sentence);
             }
         }
-        if let Some(english) = self.english.as_ref() {
-            if !out.is_empty() && out.len() < MAX_SUGGESTIONS {
-                if let Some(surface) = english.lookup(reading) {
-                    if !out.iter().any(|s| s == surface) {
-                        out.push(surface.to_string());
+        if self.english_runtime_enabled.load(Ordering::Relaxed) {
+            if let Some(english) = self.english.as_ref() {
+                if !out.is_empty() && out.len() < MAX_SUGGESTIONS {
+                    if let Some(surface) = english.lookup(reading) {
+                        if !out.iter().any(|s| s == surface) {
+                            out.push(surface.to_string());
+                        }
                     }
                 }
             }
@@ -774,7 +843,11 @@ impl Converter for NayutaEngine {
                     candidates: build_segment_candidates(
                         &arc.surface,
                         &self.lock_user_dict().entries(&span),
-                        self.english.as_ref().and_then(|e| e.lookup(&span)),
+                        if self.english_runtime_enabled.load(Ordering::Relaxed) {
+                            self.english.as_ref().and_then(|e| e.lookup(&span))
+                        } else {
+                            None
+                        },
                         &span_cands,
                         logp,
                         &span,
@@ -800,8 +873,10 @@ impl Converter for NayutaEngine {
         for entry in self.lock_user_dict().entries(reading) {
             push(&entry, &mut out);
         }
-        if let Some(surface) = self.english.as_ref().and_then(|e| e.lookup(reading)) {
-            push(surface, &mut out);
+        if self.english_runtime_enabled.load(Ordering::Relaxed) {
+            if let Some(surface) = self.english.as_ref().and_then(|e| e.lookup(reading)) {
+                push(surface, &mut out);
+            }
         }
         for cand in sort_candidates_by_cost(&self.dictionary_candidates(reading, MAX_CANDIDATES)) {
             push(&cand.surface, &mut out);
@@ -828,6 +903,15 @@ impl Converter for NayutaEngine {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .has_prefix(prefix)
+    }
+
+    fn remember_user_entry(&self, reading: &str, surface: &str) {
+        let mut dict = self.lock_user_dict();
+        if dict.promote(reading, surface) {
+            if let Err(err) = dict.save() {
+                tracing::warn!("failed to persist remembered user entry: {err}");
+            }
+        }
     }
 }
 

@@ -200,6 +200,10 @@ impl Shared {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .apply_config(&sanitized);
         }
+        if let Some(engine) = self.engine() {
+            engine.set_english_enabled(sanitized.english_conversion);
+            engine.set_surface_refiner_enabled(sanitized.surface_refiner);
+        }
         Ok(sanitized)
     }
 
@@ -431,6 +435,40 @@ impl Shared {
                 };
                 (Response::UserDictEntries(engine.user_dict_all_entries()), false)
             }
+            Request::UserDictExport => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                (Response::UserDictTsv(engine.export_user_dict_tsv()), false)
+            }
+            Request::UserDictImport { tsv } => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                match engine.import_user_dict_tsv(tsv) {
+                    Ok(count) => (Response::ImportedCount(count), false),
+                    Err(error) => (
+                        Response::Error {
+                            message: error.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
+            Request::UserDictClear => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                match engine.clear_user_dict() {
+                    Ok(()) => (Response::Ok, false),
+                    Err(error) => (
+                        Response::Error {
+                            message: error.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
             Request::Shutdown => {
                 self.shutdown();
                 (Response::Ok, true)
@@ -451,6 +489,34 @@ impl Shared {
                 };
                 match engine.reset_online_learning() {
                     Ok(()) => (Response::Ok, false),
+                    Err(error) => (
+                        Response::Error {
+                            message: error.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
+            Request::LearningExport => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                match engine.export_online_learning_json() {
+                    Ok(json) => (Response::LearningJson(json), false),
+                    Err(error) => (
+                        Response::Error {
+                            message: error.to_string(),
+                        },
+                        false,
+                    ),
+                }
+            }
+            Request::LearningImport { json } => {
+                let Some(engine) = engine.as_deref() else {
+                    return (engine_unavailable(), false);
+                };
+                match engine.import_online_learning_json(json) {
+                    Ok(updates) => (Response::LearningUpdates(updates), false),
                     Err(error) => (
                         Response::Error {
                             message: error.to_string(),
@@ -697,6 +763,9 @@ fn start_engine_load(
             };
             match NayutaEngine::open(engine_config) {
                 Ok(engine) => {
+                    let cfg = loader.current_config();
+                    engine.set_english_enabled(cfg.english_conversion);
+                    engine.set_surface_refiner_enabled(cfg.surface_refiner);
                     let status = if engine.has_scorer() {
                         EngineStatus::Ready
                     } else {

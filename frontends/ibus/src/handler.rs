@@ -352,7 +352,10 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             }
         } else {
             let text = IBusText::for_preedit(&update.preedit);
-            let cursor_pos = char_len(&text.text);
+            let total_chars = char_len(&text.text);
+            let cursor_pos = update
+                .preedit_cursor
+                .map_or(total_chars, |pos| (pos as u32).min(total_chars));
             if !self.preedit_visible {
                 self.preedit_visible = true;
                 self.sink.emit(EngineEvent::ShowPreeditText);
