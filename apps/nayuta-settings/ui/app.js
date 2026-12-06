@@ -320,6 +320,7 @@
     const named = {
       " ": "space",
       Space: "space",
+      Spacebar: "space",
       Enter: "enter",
       Escape: "escape",
       Tab: "tab",
@@ -334,7 +335,11 @@
       RomajiMode: "eisu",
     };
     let key;
-    if (named[event.key]) {
+    if (event.code === "Space") {
+      // Check physical `code` before `named["Process"]` so an active IME never turns Ctrl+Space
+      // into `zenkaku_hankaku`.
+      key = "space";
+    } else if (named[event.key]) {
       key = named[event.key];
     } else if (event.key.length === 1) {
       key = { char: event.key };

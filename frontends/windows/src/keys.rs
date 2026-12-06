@@ -36,6 +36,77 @@ pub const VK_OEM_COPY: u16 = 0xF2; // JIS カタカナ/ひらがな
 pub const VK_OEM_ATTN: u16 = 0xF0; // JIS 英数
 pub const VK_KANA: u16 = 0x15; // JIS かな (Hiragana/Katakana key)
 
+/// `TF_MOD_ALT` from Win32 `TextServices`, kept OS-independent so `keys` tests run on Linux.
+pub const TF_MOD_ALT: u32 = 0x0001;
+/// `TF_MOD_CONTROL` from Win32 `TextServices`.
+pub const TF_MOD_CONTROL: u32 = 0x0002;
+
+/// A Win32 virtual-key + `TF_MOD_*` specification for `ITfKeystrokeMgr::PreserveKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreservedKeySpec {
+    pub vk: u16,
+    pub tf_modifiers: u32,
+    pub action: Action,
+}
+
+/// Command-modified mode-switch bindings that TSF should reserve via `PreserveKey`.
+///
+/// Unmodified JIS mode keys (`半角/全角`, `英数`, `かな`) already reach `OnTestKeyDown`, whereas
+/// `Ctrl+Space` and other `Ctrl`/`Alt` chords are often claimed by host accelerators or editors
+/// (VS Code, RichEdit, Chromium/WebView2) before `OnTestKeyDown` runs. `Win` (`super_key`) chords
+/// are omitted because `TF_PRESERVEDKEY` has no Windows-key modifier flag.
+pub fn preserved_key_specs(keymap: &Keymap) -> Vec<PreservedKeySpec> {
+    let mut specs: Vec<PreservedKeySpec> = Vec::new();
+    for binding in &keymap.bindings {
+        let mods = binding.chord.mods;
+        if mods.super_key || (!mods.ctrl && !mods.alt) {
+            continue;
+        }
+        let mut tf_modifiers = 0u32;
+        if mods.ctrl {
+            tf_modifiers |= TF_MOD_CONTROL;
+        }
+        if mods.alt {
+            tf_modifiers |= TF_MOD_ALT;
+        }
+        for vk in preserved_vks(binding.chord.key) {
+            // First binding wins, matching `Keymap::lookup`.
+            if specs
+                .iter()
+                .any(|existing| existing.vk == vk && existing.tf_modifiers == tf_modifiers)
+            {
+                continue;
+            }
+            specs.push(PreservedKeySpec {
+                vk,
+                tf_modifiers,
+                action: binding.action,
+            });
+        }
+    }
+    specs
+}
+
+fn preserved_vks(key: KeyName) -> Vec<u16> {
+    match key {
+        KeyName::Space => vec![VK_SPACE],
+        KeyName::Enter => vec![VK_RETURN],
+        KeyName::Escape => vec![VK_ESCAPE],
+        KeyName::Tab => vec![VK_TAB],
+        KeyName::Backspace => vec![VK_BACK],
+        KeyName::Delete => vec![VK_DELETE],
+        KeyName::ZenkakuHankaku => vec![VK_KANJI, VK_OEM_AUTO, VK_OEM_ENLW],
+        KeyName::Eisu => vec![VK_OEM_ATTN],
+        KeyName::Kana => vec![VK_OEM_COPY, VK_KANA],
+        KeyName::Muhenkan => vec![VK_NONCONVERT],
+        KeyName::Henkan => vec![VK_CONVERT],
+        KeyName::Char(c) if c.is_ascii_alphanumeric() => {
+            vec![u16::from(c.to_ascii_uppercase() as u8)]
+        }
+        KeyName::Char(_) => Vec::new(),
+    }
+}
+
 /// Windows virtual key → logical [`KeyName`] for the shared keymap.
 ///
 /// The JIS mode keys collapse to one logical name each because their virtual key depends on the
@@ -396,6 +467,51 @@ mod tests {
         assert_eq!(
             translate_vk(VK_CONVERT, None, plain),
             Some(KeyEvent::plain(KeyCode::Henkan))
+        );
+    }
+
+    #[test]
+    fn preserved_key_specs_include_ctrl_space_and_preserve_priority() {
+        use nayuta_proto::keymap::{Binding, Chord};
+
+        let keymap = Keymap {
+            bindings: vec![
+                Binding {
+                    chord: Chord::plain(KeyName::ZenkakuHankaku),
+                    action: Action::ToggleOpen,
+                },
+                Binding {
+                    chord: Chord::ctrl(KeyName::Space),
+                    action: Action::ToHiragana,
+                },
+                Binding {
+                    chord: Chord::ctrl(KeyName::Space),
+                    action: Action::ToAlphanumeric,
+                },
+                Binding {
+                    chord: Chord::alt(KeyName::Char('`')),
+                    action: Action::ToggleOpen,
+                },
+                Binding {
+                    chord: Chord {
+                        key: KeyName::Space,
+                        mods: Modifiers {
+                            super_key: true,
+                            ..Modifiers::none()
+                        },
+                    },
+                    action: Action::ToggleOpen,
+                },
+            ],
+        };
+        let specs = preserved_key_specs(&keymap);
+        assert_eq!(
+            specs,
+            vec![PreservedKeySpec {
+                vk: VK_SPACE,
+                tf_modifiers: TF_MOD_CONTROL,
+                action: Action::ToHiragana,
+            }]
         );
     }
 }

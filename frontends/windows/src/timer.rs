@@ -14,8 +14,8 @@ use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, RegisterClassW, SetTimer,
-    HWND_MESSAGE, WM_TIMER, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PostMessageW, RegisterClassW,
+    SetTimer, HWND_MESSAGE, WM_APP, WM_TIMER, WNDCLASSW,
 };
 
 /// Window class name of the timer window.
@@ -24,9 +24,37 @@ const CLASS_NAME: PCWSTR = w!("NayutaLiveTimerWindow");
 /// Win32 timer identifier; the window only ever owns one timer.
 const TIMER_ID: usize = 1;
 
+/// Posted from background threads (such as `KeymapCache` refresh) to run a callback on the STA.
+const WM_NOTIFY_CALLBACK: u32 = WM_APP + 1;
+
+#[derive(Clone)]
+struct WindowCallbacks {
+    on_timer: Rc<dyn Fn()>,
+    on_notify: Option<Rc<dyn Fn()>>,
+}
+
 thread_local! {
-    /// Callback per timer window, on the STA thread that created it.
-    static CALLBACKS: RefCell<HashMap<isize, Rc<dyn Fn()>>> = RefCell::new(HashMap::new());
+    /// Callbacks per timer window, on the STA thread that created it.
+    static CALLBACKS: RefCell<HashMap<isize, WindowCallbacks>> = RefCell::new(HashMap::new());
+}
+
+/// Thread-safe handle that posts [`WM_NOTIFY_CALLBACK`] back to the STA timer window.
+#[derive(Debug, Clone, Copy)]
+pub struct TimerNotifier {
+    hwnd_raw: isize,
+}
+
+impl TimerNotifier {
+    /// Posts a wake-up message to the STA window; ignores errors if the window was already closed.
+    pub fn notify(&self) {
+        if self.hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(self.hwnd_raw as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_NOTIFY_CALLBACK, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Registers the timer window class exactly once per process.
@@ -66,6 +94,11 @@ impl fmt::Debug for LiveTimer {
 impl LiveTimer {
     /// Creates the hidden timer window invoking `on_fire` whenever a timer expires.
     pub fn new(on_fire: Rc<dyn Fn()>) -> Option<Self> {
+        Self::with_notify(on_fire, None)
+    }
+
+    /// Creates the hidden timer window with both a timer callback and a cross-thread notify hook.
+    pub fn with_notify(on_fire: Rc<dyn Fn()>, on_notify: Option<Rc<dyn Fn()>>) -> Option<Self> {
         register_class();
         let module = crate::module_handle()?;
         let hwnd = unsafe {
@@ -86,9 +119,22 @@ impl LiveTimer {
         }
         .ok()?;
         CALLBACKS.with(|callbacks| {
-            callbacks.borrow_mut().insert(hwnd.0 as isize, on_fire);
+            callbacks.borrow_mut().insert(
+                hwnd.0 as isize,
+                WindowCallbacks {
+                    on_timer: on_fire,
+                    on_notify,
+                },
+            );
         });
         Some(LiveTimer { hwnd, armed: false })
+    }
+
+    /// Cross-thread notifier targeting this window's STA thread.
+    pub fn notifier(&self) -> TimerNotifier {
+        TimerNotifier {
+            hwnd_raw: self.hwnd.0 as isize,
+        }
     }
 
     /// The timer window handle, mostly useful for logging.
@@ -155,8 +201,18 @@ unsafe extern "system" fn wnd_proc(
         unsafe {
             let _ = KillTimer(Some(hwnd), TIMER_ID);
         }
-        let callback =
-            CALLBACKS.with(|callbacks| callbacks.borrow().get(&(hwnd.0 as isize)).cloned());
+        let callback = CALLBACKS
+            .with(|callbacks| callbacks.borrow().get(&(hwnd.0 as isize)).cloned())
+            .map(|entry| entry.on_timer);
+        if let Some(callback) = callback {
+            callback();
+        }
+        return LRESULT(0);
+    }
+    if message == WM_NOTIFY_CALLBACK {
+        let callback = CALLBACKS
+            .with(|callbacks| callbacks.borrow().get(&(hwnd.0 as isize)).cloned())
+            .and_then(|entry| entry.on_notify);
         if let Some(callback) = callback {
             callback();
         }

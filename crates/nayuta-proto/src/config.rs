@@ -304,4 +304,44 @@ ctrl = true
         assert_eq!(config.live_conversion_ms, MAX_LIVE_CONVERSION_MS);
         assert_eq!(config.intra_threads, 1);
     }
+
+    #[test]
+    fn ctrl_space_and_alt_space_survive_toml_pretty_round_trip() {
+        // Mirrors `save_config_file`, which uses `toml::to_string_pretty` + `sanitized()`.
+        let mut config = NayutaConfig::default();
+        config.keymap.bindings.push(Binding {
+            chord: Chord::ctrl(KeyName::Space),
+            action: Action::ToggleOpen,
+        });
+        config.keymap.bindings.push(Binding {
+            chord: Chord::alt(KeyName::Space),
+            action: Action::ToHiragana,
+        });
+        let sanitized = config.sanitized();
+        let toml_text = toml::to_string_pretty(&sanitized).expect("toml pretty");
+        let reparsed = toml::from_str::<NayutaConfig>(&toml_text)
+            .expect("toml parse")
+            .sanitized();
+        assert_eq!(reparsed.keymap, sanitized.keymap);
+        assert_eq!(
+            reparsed.keymap.lookup(
+                KeyName::Space,
+                crate::types::Modifiers {
+                    ctrl: true,
+                    ..crate::types::Modifiers::none()
+                }
+            ),
+            Some(Action::ToggleOpen)
+        );
+        assert_eq!(
+            reparsed.keymap.lookup(
+                KeyName::Space,
+                crate::types::Modifiers {
+                    alt: true,
+                    ..crate::types::Modifiers::none()
+                }
+            ),
+            Some(Action::ToHiragana)
+        );
+    }
 }
