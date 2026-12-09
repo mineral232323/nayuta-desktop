@@ -172,6 +172,8 @@ pub struct Session {
     auto_latin: bool,
     /// Whether this session consumes keys ([`InputMode::Hiragana`]) or passes them all through.
     mode: InputMode,
+    /// Confirmed text after the cursor, refreshed on every request (empty for secure fields).
+    right_context: String,
 }
 
 impl fmt::Debug for Session {
@@ -190,6 +192,7 @@ impl fmt::Debug for Session {
             .field("auto_return_to_japanese", &self.auto_return_to_japanese)
             .field("online_learning", &self.online_learning)
             .field("auto_user_dict", &self.auto_user_dict)
+            .field("right_context", &self.right_context)
             .field("ambiguous_focus", &self.ambiguous_focus)
             .field("live_ambiguous_candidates", &self.live_ambiguous_candidates)
             .field("auto_latin", &self.auto_latin)
@@ -266,6 +269,7 @@ impl Session {
             auto_return_to_japanese: true,
             online_learning: true,
             auto_user_dict: true,
+            right_context: String::new(),
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
             auto_latin: false,
@@ -340,6 +344,16 @@ impl Session {
         self.auto_user_dict
     }
 
+    /// Confirmed text after the cursor that the next conversion will see.
+    pub fn right_context(&self) -> &str {
+        &self.right_context
+    }
+
+    /// Records the confirmed text after the cursor for the next conversion.
+    pub fn set_right_context(&mut self, right_context: Option<&str>) {
+        self.right_context = right_context.unwrap_or("").to_string();
+    }
+
     /// Updates automatic user-dictionary registration for manually chosen candidates.
     pub fn set_auto_user_dict(&mut self, enabled: bool) {
         self.auto_user_dict = enabled;
@@ -383,13 +397,18 @@ impl Session {
     // ---------------------------------------------------------------- keys
 
     /// Handles one key press.
+    ///
+    /// `surrounding_context` is the confirmed text before the cursor and
+    /// `surrounding_context_after` the text after it (used by the stage-2 right context).
     pub fn process_key(
         &mut self,
         key: &KeyEvent,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
         converter: &dyn Converter,
         engine_status: EngineStatus,
     ) -> UiUpdate {
+        self.set_right_context(surrounding_context_after);
         // 英字/直接入力 mode: nothing is composed, so every key belongs to the application.
         if self.mode == InputMode::Alphanumeric {
             return UiUpdate::passthrough();
@@ -413,9 +432,11 @@ impl Session {
     pub fn trigger_live_convert(
         &mut self,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
         converter: &dyn Converter,
         engine_status: EngineStatus,
     ) -> UiUpdate {
+        self.set_right_context(surrounding_context_after);
         if self.state != SessionState::Composing {
             return self.current_ui(false);
         }
@@ -434,7 +455,11 @@ impl Session {
         }
 
         self.absorb_pending_romaji();
-        let engine_segments = converter.segments(&self.reading, context(surrounding_context));
+        let engine_segments = converter.segments_with_right_context(
+            &self.reading,
+            context(surrounding_context),
+            &self.right_context,
+        );
         if engine_segments.is_empty() {
             return self.composing_ui(true).live_after(None);
         }
@@ -466,8 +491,10 @@ impl Session {
         &mut self,
         index: usize,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
         converter: &dyn Converter,
     ) -> UiUpdate {
+        self.set_right_context(surrounding_context_after);
         match self.state {
             SessionState::Idle | SessionState::LatinComposing => self.current_ui(false),
             SessionState::SegmentConverting => {
@@ -483,7 +510,11 @@ impl Session {
                 }
                 self.absorb_pending_romaji();
                 let text = self.reading.clone();
-                let candidates = converter.convert(&text, context(surrounding_context));
+                let candidates = converter.convert_with_right_context(
+                    &text,
+                    context(surrounding_context),
+                    &self.right_context,
+                );
                 let Some(chosen) = candidates.get(index).cloned() else {
                     return self.current_ui(true);
                 };
@@ -1266,7 +1297,11 @@ impl Session {
         if self.reading.is_empty() {
             return self.empty_ui(false);
         }
-        let engine_segments = converter.segments(&self.reading, context(surrounding_context));
+        let engine_segments = converter.segments_with_right_context(
+            &self.reading,
+            context(surrounding_context),
+            &self.right_context,
+        );
         if engine_segments.is_empty() {
             return self.composing_ui(true);
         }
@@ -1396,7 +1431,11 @@ impl Session {
             .collect();
         let prefix_context = format!("{surrounding_context}{prefix_surfaces}");
         let suffix_reading = span_string(&chars, tail_start, chars.len());
-        let tail_segs = converter.segments(&suffix_reading, &prefix_context);
+        let tail_segs = converter.segments_with_right_context(
+            &suffix_reading,
+            &prefix_context,
+            &self.right_context,
+        );
 
         let mut cursor = tail_start;
         for seg in tail_segs {
@@ -1565,6 +1604,7 @@ impl Session {
                 && self.touched.get(index).copied().unwrap_or(false)
                 && !reading.is_empty()
                 && !surface.is_empty()
+                && converter.should_auto_learn_user_word(&reading, &surface)
             {
                 converter.remember_user_entry(&reading, &surface);
             }

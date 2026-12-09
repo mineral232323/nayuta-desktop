@@ -12,7 +12,7 @@
       shift_latin: true,
       auto_english: "auto",
       auto_return_to_japanese: true,
-      online_learning: true,
+      online_learning: false,
       ambiguous_focus: true,
       live_ambiguous_candidates: false,
       auto_user_dict: true,

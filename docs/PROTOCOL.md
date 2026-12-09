@@ -19,7 +19,7 @@
 
 ### Protocol Version
 ```rust
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 ```
 クライアントは初回接続時に `Request::Hello { protocol_version: PROTOCOL_VERSION, client_name: String }` を送り、デーモンが `Response::Hello { protocol_version, engine_status, daemon_pid }` を返す。バージョン不一致時は明確なエラーを返す。
 
@@ -95,17 +95,25 @@ pub enum Request {
         key: KeyEvent,
         /// カーソル直前の確定済み文脈（最大 64 文字程度でフロント側が切り出してよい）
         surrounding_context: Option<String>,
+        /// カーソル直後の確定済み文脈（最大 32 文字・改行まで）。2 段目 Refiner の右文脈。
+        /// 機密入力欄（パスワード等）ではフロント側が空を送る。
+        #[serde(default)]
+        surrounding_context_after: Option<String>,
     },
     /// フロント側のワンショットタイマー満了時に呼ぶライブ変換トリガ
     TriggerLiveConvert {
         session_id: SessionId,
         surrounding_context: Option<String>,
+        #[serde(default)]
+        surrounding_context_after: Option<String>,
     },
     /// 候補リストをマウスクリック等で直接選択したとき
     SelectCandidate {
         session_id: SessionId,
         index: usize,
         surrounding_context: Option<String>,
+        #[serde(default)]
+        surrounding_context_after: Option<String>,
     },
     FocusOut {
         session_id: SessionId,
@@ -242,7 +250,7 @@ pub struct NayutaConfig {
     pub shift_latin: bool,
     pub auto_english: bool,
     pub auto_return_to_japanese: bool,
-    pub online_learning: bool,
+    pub online_learning: bool,            // 既定 false（Android v0.2.23 準拠・オプトイン）
     pub intra_threads: usize,             // sanitized: 1..=MAX_INTRA_THREADS (32)
     pub keymap: Keymap,                   // モード切替キー（下記）
     pub exclusions: AppExclusions,        // 除外アプリ（下記）
@@ -352,7 +360,7 @@ apps = ["notepad.exe", "*steam*", 'C:\\Games\\game.exe']
      - `Right` / `Left`（修飾なし）: フォーカス文節を右/左へ移動
      - `Shift + Right` / `Shift + Left`: フォーカス文節の区切りを 1 文字伸ばす / 縮める（該当文節を `candidates_for` で引き直し、残りの末尾は確定済み前半を文脈として `segments()` で再分割する）
      - `Tab` / `Shift+Tab`: 次の/前の曖昧語（`ambiguous == true`）へジャンプ（無ければ次/前の文節）
-     - `Enter`: 全文節を結合して確定し、各文節（または確定語）に対して `learn()` を呼ぶとともに、`auto_user_dict` 有効時は手動変更した文節をユーザー辞書へ記憶して `Idle` へ
+     - `Enter`: 全文節を結合して確定し、各文節（または確定語）に対して `learn()` を呼ぶ（`online_learning` 有効時のみ）とともに、`auto_user_dict` 有効時は手動変更した文節をユーザー辞書へ記憶して `Idle` へ。ただしシステム辞書・数詞・英語辞書に既にある語は `should_auto_learn_user_word` が偽を返すため記憶しない（同音異義語の固定化防止）
      - `Escape` / `Backspace`: `Composing`（読み）へ戻る
      - 文字キー（小文字ローマ字等）: 現在の変換結果を確定して `learn()` し、新しい文字から `Composing` を開始
 5. **`FocusOut` / `Reset`**:
@@ -457,18 +465,21 @@ NayutaUiUpdate *nayuta_session_process_key(
     NayutaClient *client,
     uint64_t session_id,
     NayutaKeyEvent key,
-    const char *surrounding_context // nullable UTF-8
+    const char *surrounding_context,       // nullable UTF-8（カーソル前）
+    const char *surrounding_context_after  // nullable UTF-8（カーソル後）
 );
 NayutaUiUpdate *nayuta_session_trigger_live_convert(
     NayutaClient *client,
     uint64_t session_id,
-    const char *surrounding_context // nullable UTF-8
+    const char *surrounding_context,
+    const char *surrounding_context_after
 );
 NayutaUiUpdate *nayuta_session_select_candidate(
     NayutaClient *client,
     uint64_t session_id,
     size_t index,
-    const char *surrounding_context // nullable UTF-8
+    const char *surrounding_context,
+    const char *surrounding_context_after
 );
 NayutaUiUpdate *nayuta_session_focus_out(NayutaClient *client, uint64_t session_id);
 NayutaUiUpdate *nayuta_session_reset(NayutaClient *client, uint64_t session_id);

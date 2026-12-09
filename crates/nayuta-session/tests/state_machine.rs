@@ -26,6 +26,8 @@ struct MockConverter {
     english_words: Option<EnglishWordList>,
     learned: Mutex<Vec<Learned>>,
     remembered: Mutex<Vec<(String, String)>>,
+    /// Right contexts the session passed to the converter, in call order.
+    right_contexts: Mutex<Vec<String>>,
 }
 
 impl MockConverter {
@@ -58,6 +60,32 @@ impl MockConverter {
 }
 
 impl Converter for MockConverter {
+    fn convert_with_right_context(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+    ) -> Vec<String> {
+        self.right_contexts
+            .lock()
+            .unwrap()
+            .push(right_context.to_string());
+        self.convert(reading, context)
+    }
+
+    fn segments_with_right_context(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+    ) -> Vec<EngineSegment> {
+        self.right_contexts
+            .lock()
+            .unwrap()
+            .push(right_context.to_string());
+        self.segments(reading, context)
+    }
+
     fn convert(&self, reading: &str, _context: &str) -> Vec<String> {
         self.sentences
             .get(reading)
@@ -157,7 +185,7 @@ fn send(
     converter: &MockConverter,
     status: EngineStatus,
 ) -> UiUpdate {
-    session.process_key(&key, Some(""), converter, status)
+    session.process_key(&key, Some(""), None, converter, status)
 }
 
 fn send_with_shift(
@@ -229,7 +257,7 @@ fn live_conversion_then_typing_through_returns_to_composing() {
     let mut session = session();
     type_text(&mut session, "kyou", &converter, READY);
 
-    let update = session.trigger_live_convert(Some(""), &converter, READY);
+    let update = session.trigger_live_convert(Some(""), None, &converter, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
     assert_eq!(span_texts(&update), vec!["今日"]);
     assert!(update.candidates.is_none());
@@ -247,11 +275,32 @@ fn live_conversion_then_typing_through_returns_to_composing() {
 }
 
 #[test]
+fn the_right_context_reaches_the_converter() {
+    let converter =
+        MockConverter::with_segments("きょう", vec![(3, vec!["今日".to_string()], false)]);
+    let mut session = session();
+    for c in "kyou".chars() {
+        session.process_key(&KeyEvent::ch(c), Some(""), Some("です。"), &converter, READY);
+    }
+    assert_eq!(session.right_context(), "です。");
+
+    session.trigger_live_convert(Some(""), Some("です。"), &converter, READY);
+    assert_eq!(converter.right_contexts.lock().unwrap().last().unwrap(), "です。");
+
+    // A request without a right context clears it again (the session is already live-converted,
+    // so this only refreshes the stored context).
+    let calls = converter.right_contexts.lock().unwrap().len();
+    session.trigger_live_convert(Some(""), None, &converter, READY);
+    assert_eq!(session.right_context(), "");
+    assert_eq!(converter.right_contexts.lock().unwrap().len(), calls);
+}
+
+#[test]
 fn live_conversion_stays_composing_when_nothing_changed() {
     let converter = MockConverter::with_segments("あ", vec![(1, vec!["あ".to_string()], false)]);
     let mut session = session();
     type_text(&mut session, "a", &converter, READY);
-    let update = session.trigger_live_convert(None, &converter, READY);
+    let update = session.trigger_live_convert(None, None, &converter, READY);
     assert_eq!(session.state(), SessionState::Composing);
     assert_eq!(span_texts(&update), vec!["あ"]);
     assert_eq!(update.live_convert_after_ms, None);
@@ -262,7 +311,7 @@ fn live_conversion_waits_while_the_engine_loads() {
     let converter = MockConverter::default();
     let mut session = session();
     type_text(&mut session, "kyou", &converter, EngineStatus::Loading);
-    let update = session.trigger_live_convert(Some(""), &converter, EngineStatus::Loading);
+    let update = session.trigger_live_convert(Some(""), None, &converter, EngineStatus::Loading);
     assert_eq!(session.state(), SessionState::Composing);
     assert!(update.aux_text.is_some());
     assert_eq!(update.live_convert_after_ms, None);
@@ -438,7 +487,7 @@ fn tab_from_live_conversion_focuses_the_first_ambiguous_segment() {
     );
     let mut session = session();
     type_text(&mut session, "kyouha", &converter, READY);
-    session.trigger_live_convert(None, &converter, READY);
+    session.trigger_live_convert(None, None, &converter, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
 
     let update = send_with_shift(&mut session, KeyCode::Tab, false, &converter);
@@ -480,7 +529,7 @@ fn direct_candidate_selection_commits_the_whole_sentence() {
 
     let mut session = session();
     type_text(&mut session, "kyou", &converter, READY);
-    let update = session.select_candidate(1, Some(""), &converter);
+    let update = session.select_candidate(1, Some(""), None, &converter);
     assert_eq!(update.commit_text.as_deref(), Some("京"));
     assert_eq!(session.state(), SessionState::Idle);
     assert_eq!(converter.learned().len(), 1);
@@ -723,7 +772,7 @@ fn shift_letter_mid_japanese_commits_japanese_and_starts_latin() {
 
     // Case 2: during LiveConverted (commits converted Japanese + learns)
     type_text(&mut session, "kyouha", &converter, READY);
-    session.trigger_live_convert(Some(""), &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
     let u = send_with_shift(&mut session, KeyCode::Char('R'), true, &converter);
     assert_eq!(u.commit_text.as_deref(), Some("今日は"));
@@ -852,14 +901,14 @@ fn direct_selection_beyond_the_model_window_does_not_learn() {
     let mut session = session();
     type_text(&mut session, "kyou", &converter, READY);
 
-    let update = session.select_candidate(8, Some(""), &converter);
+    let update = session.select_candidate(8, Some(""), None, &converter);
     assert_eq!(update.commit_text.as_deref(), Some("候補8"));
     assert_eq!(session.state(), SessionState::Idle);
     assert!(converter.learned().is_empty());
 
     let mut session = self::session();
     type_text(&mut session, "kyou", &converter, READY);
-    let update = session.select_candidate(2, Some(""), &converter);
+    let update = session.select_candidate(2, Some(""), None, &converter);
     assert_eq!(update.commit_text.as_deref(), Some("候補2"));
     let learned = converter.learned();
     assert_eq!(learned.len(), 1);
@@ -880,7 +929,7 @@ fn segment_learning_uses_the_running_sentence_context() {
     send(&mut session, KeyEvent::plain(KeyCode::Space), &converter, READY);
 
     let event = KeyEvent::plain(KeyCode::Enter);
-    let update = session.process_key(&event, Some("前"), &converter, READY);
+    let update = session.process_key(&event, Some("前"), None, &converter, READY);
     assert_eq!(update.commit_text.as_deref(), Some("今日は"));
 
     let learned = converter.learned();
@@ -1133,7 +1182,7 @@ fn escape_and_shift_enter_let_user_commit_hiragana_after_live_conversion() {
 
     // Esc cancels live conversion back to hiragana WITHOUT re-arming the live timer.
     type_text(&mut session, "kyou", &converter, READY);
-    session.trigger_live_convert(Some(""), &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
     let canceled = send(&mut session, KeyEvent::plain(KeyCode::Escape), &converter, READY);
     assert_eq!(session.state(), SessionState::Composing);
@@ -1145,7 +1194,7 @@ fn escape_and_shift_enter_let_user_commit_hiragana_after_live_conversion() {
 
     // Muhenkan also cancels live conversion without re-arming the live timer.
     type_text(&mut session, "kyou", &converter, READY);
-    session.trigger_live_convert(Some(""), &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
     let muhenkan = send(&mut session, KeyEvent::plain(KeyCode::Muhenkan), &converter, READY);
     assert_eq!(session.state(), SessionState::Composing);
     assert_eq!(span_texts(&muhenkan), vec!["きょう"]);
@@ -1154,7 +1203,7 @@ fn escape_and_shift_enter_let_user_commit_hiragana_after_live_conversion() {
 
     // Shift+Enter commits hiragana in one keystroke even from LiveConverted.
     type_text(&mut session, "kyou", &converter, READY);
-    session.trigger_live_convert(Some(""), &converter, READY);
+    session.trigger_live_convert(Some(""), None, &converter, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
     let direct = send_with_shift(&mut session, KeyCode::Enter, true, &converter);
     assert_eq!(direct.commit_text.as_deref(), Some("きょう"));
@@ -1266,7 +1315,7 @@ fn space_focuses_the_first_ambiguous_segment_by_default() {
 
     // LiveConverted -> Space / Down also focuses segment 1.
     type_text(&mut session, "kyouhai", &converter, READY);
-    session.trigger_live_convert(None, &converter, READY);
+    session.trigger_live_convert(None, None, &converter, READY);
     let update = send(&mut session, KeyEvent::plain(KeyCode::Down), &converter, READY);
     assert_eq!(session.state(), SessionState::SegmentConverting);
     assert_eq!(session.focused_segment(), 1);
@@ -1328,7 +1377,7 @@ fn live_ambiguous_candidates_shows_candidates_only_when_ambiguous() {
     let mut session = session();
     session.set_live_ambiguous_candidates(true);
     type_text(&mut session, "kyouha", &confident, READY);
-    let live = session.trigger_live_convert(Some(""), &confident, READY);
+    let live = session.trigger_live_convert(Some(""), None, &confident, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
     assert!(live.candidates.is_none());
     // Digits still commit normally when no live candidate window is shown.
@@ -1344,7 +1393,7 @@ fn live_ambiguous_candidates_shows_candidates_only_when_ambiguous() {
         ],
     );
     type_text(&mut session, "kyouha", &ambiguous, READY);
-    let live = session.trigger_live_convert(Some(""), &ambiguous, READY);
+    let live = session.trigger_live_convert(Some(""), None, &ambiguous, READY);
     assert_eq!(session.state(), SessionState::LiveConverted);
     assert_eq!(session.focused_segment(), 1);
     assert_eq!(live.preedit[0].style, PreeditStyle::Underline);
@@ -1364,7 +1413,7 @@ fn live_ambiguous_candidates_shows_candidates_only_when_ambiguous() {
 
     // Down / Space immediately cycles to the next candidate since the list is already open.
     type_text(&mut session, "kyouha", &ambiguous, READY);
-    session.trigger_live_convert(Some(""), &ambiguous, READY);
+    session.trigger_live_convert(Some(""), None, &ambiguous, READY);
     let cycled = send(&mut session, KeyEvent::plain(KeyCode::Down), &ambiguous, READY);
     assert_eq!(session.state(), SessionState::SegmentConverting);
     assert_eq!(cycled.candidates.as_ref().unwrap().cursor, 1);
@@ -1374,8 +1423,8 @@ fn live_ambiguous_candidates_shows_candidates_only_when_ambiguous() {
 
     // Clicking or pressing digit 2 selects the candidate directly on the ambiguous segment.
     type_text(&mut session, "kyouha", &ambiguous, READY);
-    session.trigger_live_convert(Some(""), &ambiguous, READY);
-    let picked = session.select_candidate(1, Some(""), &ambiguous);
+    session.trigger_live_convert(Some(""), None, &ambiguous, READY);
+    let picked = session.select_candidate(1, Some(""), None, &ambiguous);
     assert_eq!(picked.commit_text.as_deref(), Some("今日葉"));
     assert_eq!(session.state(), SessionState::Idle);
     assert_eq!(ambiguous.learned().len(), 2);

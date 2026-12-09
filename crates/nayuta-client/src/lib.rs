@@ -10,7 +10,7 @@
 //! # fn main() -> Result<(), nayuta_client::ClientError> {
 //! let mut client = NayutaClient::connect_or_spawn(ClientConfig::default())?;
 //! let session = client.create_session()?;
-//! let update = client.process_key(session, &KeyEvent::ch('a'), None)?;
+//! let update = client.process_key(session, &KeyEvent::ch('a'), None, None)?;
 //! println!("{:?}", update.preedit);
 //! client.destroy_session(session)?;
 //! # Ok(())
@@ -356,11 +356,13 @@ impl NayutaClient {
         session_id: SessionId,
         key: &KeyEvent,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Result<UiUpdate, ClientError> {
         self.session_ui(&Request::ProcessKey {
             session_id,
             key: key.clone(),
             surrounding_context: surrounding_context.map(str::to_string),
+            surrounding_context_after: surrounding_context_after.map(str::to_string),
         })
     }
 
@@ -369,10 +371,12 @@ impl NayutaClient {
         &mut self,
         session_id: SessionId,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Result<UiUpdate, ClientError> {
         self.session_ui(&Request::TriggerLiveConvert {
             session_id,
             surrounding_context: surrounding_context.map(str::to_string),
+            surrounding_context_after: surrounding_context_after.map(str::to_string),
         })
     }
 
@@ -382,11 +386,13 @@ impl NayutaClient {
         session_id: SessionId,
         index: usize,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Result<UiUpdate, ClientError> {
         self.session_ui(&Request::SelectCandidate {
             session_id,
             index,
             surrounding_context: surrounding_context.map(str::to_string),
+            surrounding_context_after: surrounding_context_after.map(str::to_string),
         })
     }
 

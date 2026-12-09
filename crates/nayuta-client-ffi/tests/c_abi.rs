@@ -168,8 +168,10 @@ fn c_abi_round_trip_and_clean_free() {
     let session = nayuta_session_create(client);
     assert_ne!(session, 0);
 
-    // Type "kyou" through the C ABI.
+    // Type "kyou" through the C ABI. The right context mirrors what a frontend reads after the
+    // cursor.
     let context = CString::new("こんにちは").unwrap();
+    let context_after = CString::new("です。").unwrap();
     let mut snapshot = Snapshot::default();
     for c in "kyou".chars() {
         snapshot = take_update(nayuta_session_process_key(
@@ -177,6 +179,7 @@ fn c_abi_round_trip_and_clean_free() {
             session,
             char_key(c),
             context.as_ptr(),
+            context_after.as_ptr(),
         ));
         assert!(snapshot.ok);
         assert!(snapshot.handled);
@@ -192,6 +195,7 @@ fn c_abi_round_trip_and_clean_free() {
         client,
         session,
         context.as_ptr(),
+        context_after.as_ptr(),
     ));
     assert!(snapshot.ok);
     let converted: String = snapshot.preedit.iter().map(|(text, _)| text.as_str()).collect();
@@ -205,6 +209,7 @@ fn c_abi_round_trip_and_clean_free() {
         session,
         code_key(NayutaKeyCode::NayutaKeySpace),
         ptr::null(),
+        ptr::null(),
     ));
     assert!(snapshot.ok);
     let candidates = snapshot.candidates;
@@ -217,6 +222,7 @@ fn c_abi_round_trip_and_clean_free() {
         client,
         session,
         0,
+        ptr::null(),
         ptr::null(),
     ));
     assert!(snapshot.ok);
@@ -232,12 +238,19 @@ fn c_abi_round_trip_and_clean_free() {
 
     // Commit a second sentence through Enter to exercise the commit + learn path.
     for c in "kyou".chars() {
-        take_update(nayuta_session_process_key(client, session, char_key(c), ptr::null()));
+        take_update(nayuta_session_process_key(
+            client,
+            session,
+            char_key(c),
+            ptr::null(),
+            ptr::null(),
+        ));
     }
     let snapshot = take_update(nayuta_session_process_key(
         client,
         session,
         code_key(NayutaKeyCode::NayutaKeyEnter),
+        ptr::null(),
         ptr::null(),
     ));
     assert_eq!(snapshot.commit_text.as_deref(), Some("きょう"));
@@ -263,9 +276,9 @@ fn null_and_invalid_inputs_are_safe() {
     // Every update-returning entry point reports failure instead of crashing.
     let key = char_key('a');
     for update in [
-        nayuta_session_process_key(ptr::null_mut(), 1, key, ptr::null()),
-        nayuta_session_trigger_live_convert(ptr::null_mut(), 1, ptr::null()),
-        nayuta_session_select_candidate(ptr::null_mut(), 1, 0, ptr::null()),
+        nayuta_session_process_key(ptr::null_mut(), 1, key, ptr::null(), ptr::null()),
+        nayuta_session_trigger_live_convert(ptr::null_mut(), 1, ptr::null(), ptr::null()),
+        nayuta_session_select_candidate(ptr::null_mut(), 1, 0, ptr::null(), ptr::null()),
         nayuta_session_focus_out(ptr::null_mut(), 1),
         nayuta_session_reset(ptr::null_mut(), 1),
     ] {
@@ -282,6 +295,7 @@ fn null_and_invalid_inputs_are_safe() {
         client,
         1,
         invalid,
+        ptr::null(),
         ptr::null(),
     ));
     assert!(!snapshot.ok);
@@ -492,6 +506,7 @@ fn keymap_and_input_mode_reach_a_cpp_frontend() {
         session,
         char_key('k'),
         ptr::null(),
+        ptr::null(),
     ));
     assert!(update.handled && !update.preedit.is_empty());
 
@@ -512,6 +527,7 @@ fn keymap_and_input_mode_reach_a_cpp_frontend() {
         session,
         char_key('k'),
         ptr::null(),
+        ptr::null(),
     ));
     assert!(!update.handled, "direct input belongs to the application");
     assert!(update.preedit.is_empty());
@@ -526,6 +542,7 @@ fn keymap_and_input_mode_reach_a_cpp_frontend() {
         client,
         session,
         char_key('k'),
+        ptr::null(),
         ptr::null(),
     ));
     assert!(update.handled, "Japanese input composes again");

@@ -432,20 +432,27 @@ pub extern "C" fn nayuta_session_destroy(client: *mut NayutaClient, session_id: 
     });
 }
 
-/// Sends one key press. `surrounding_context` may be `NULL`.
+/// Sends one key press. `surrounding_context` / `surrounding_context_after` may be `NULL`.
 #[no_mangle]
 pub extern "C" fn nayuta_session_process_key(
     client: *mut NayutaClient,
     session_id: u64,
     key: NayutaKeyEvent,
     surrounding_context: *const c_char,
+    surrounding_context_after: *const c_char,
 ) -> *mut NayutaUiUpdate {
     update_from(client, |client| {
         let Some(key) = key_event(&key) else {
             return Ok(UiUpdate::passthrough());
         };
         let context = unsafe { optional_string(surrounding_context) };
-        client.process_key(session_id, &key, context.as_deref())
+        let context_after = unsafe { optional_string(surrounding_context_after) };
+        client.process_key(
+            session_id,
+            &key,
+            context.as_deref(),
+            context_after.as_deref(),
+        )
     })
 }
 
@@ -455,10 +462,12 @@ pub extern "C" fn nayuta_session_trigger_live_convert(
     client: *mut NayutaClient,
     session_id: u64,
     surrounding_context: *const c_char,
+    surrounding_context_after: *const c_char,
 ) -> *mut NayutaUiUpdate {
     update_from(client, |client| {
         let context = unsafe { optional_string(surrounding_context) };
-        client.trigger_live_convert(session_id, context.as_deref())
+        let context_after = unsafe { optional_string(surrounding_context_after) };
+        client.trigger_live_convert(session_id, context.as_deref(), context_after.as_deref())
     })
 }
 
@@ -469,10 +478,17 @@ pub extern "C" fn nayuta_session_select_candidate(
     session_id: u64,
     index: usize,
     surrounding_context: *const c_char,
+    surrounding_context_after: *const c_char,
 ) -> *mut NayutaUiUpdate {
     update_from(client, |client| {
         let context = unsafe { optional_string(surrounding_context) };
-        client.select_candidate(session_id, index, context.as_deref())
+        let context_after = unsafe { optional_string(surrounding_context_after) };
+        client.select_candidate(
+            session_id,
+            index,
+            context.as_deref(),
+            context_after.as_deref(),
+        )
     })
 }
 

@@ -27,6 +27,7 @@ pub trait Backend {
         session: SessionId,
         key: &KeyEvent,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate>;
 
     /// Fires the live-conversion timer.
@@ -34,6 +35,7 @@ pub trait Backend {
         &mut self,
         session: SessionId,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate>;
 
     /// Selects a candidate directly (mouse click).
@@ -42,6 +44,7 @@ pub trait Backend {
         session: SessionId,
         index: usize,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate>;
 
     /// Reports that the focused application went away.
@@ -160,16 +163,22 @@ impl Backend for DaemonBackend {
         session: SessionId,
         key: &KeyEvent,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate> {
-        self.with_client(|client| client.process_key(session, key, surrounding_context))
+        self.with_client(|client| {
+            client.process_key(session, key, surrounding_context, surrounding_context_after)
+        })
     }
 
     fn trigger_live_convert(
         &mut self,
         session: SessionId,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate> {
-        self.with_client(|client| client.trigger_live_convert(session, surrounding_context))
+        self.with_client(|client| {
+            client.trigger_live_convert(session, surrounding_context, surrounding_context_after)
+        })
     }
 
     fn select_candidate(
@@ -177,9 +186,10 @@ impl Backend for DaemonBackend {
         session: SessionId,
         index: usize,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate> {
         self.with_client(|client| {
-            client.select_candidate(session, index, surrounding_context)
+            client.select_candidate(session, index, surrounding_context, surrounding_context_after)
         })
     }
 

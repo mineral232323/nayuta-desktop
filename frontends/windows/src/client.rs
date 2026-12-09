@@ -171,6 +171,7 @@ impl TsfClient {
         &mut self,
         key: &KeyEvent,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate> {
         let Some(session) = self.ensure_session() else {
             tracing::debug!(key = ?key.code, "process_key: no daemon session");
@@ -183,8 +184,9 @@ impl TsfClient {
             context_chars = surrounding_context.map_or(0, str::len),
             "process_key: sending to nayuta-daemon"
         );
-        let update =
-            self.with_client(|client| client.process_key(session, key, surrounding_context));
+        let update = self.with_client(|client| {
+            client.process_key(session, key, surrounding_context, surrounding_context_after)
+        });
         match &update {
             Some(update) => tracing::trace!(
                 session,
@@ -202,9 +204,15 @@ impl TsfClient {
     }
 
     /// Fires the live-conversion timer.
-    pub fn trigger_live_convert(&mut self, surrounding_context: Option<&str>) -> Option<UiUpdate> {
+    pub fn trigger_live_convert(
+        &mut self,
+        surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
+    ) -> Option<UiUpdate> {
         let session = self.ensure_session()?;
-        self.with_client(|client| client.trigger_live_convert(session, surrounding_context))
+        self.with_client(|client| {
+            client.trigger_live_convert(session, surrounding_context, surrounding_context_after)
+        })
     }
 
     /// Selects a candidate directly (candidate window click).
@@ -212,9 +220,12 @@ impl TsfClient {
         &mut self,
         index: usize,
         surrounding_context: Option<&str>,
+        surrounding_context_after: Option<&str>,
     ) -> Option<UiUpdate> {
         let session = self.ensure_session()?;
-        self.with_client(|client| client.select_candidate(session, index, surrounding_context))
+        self.with_client(|client| {
+            client.select_candidate(session, index, surrounding_context, surrounding_context_after)
+        })
     }
 
     /// Reports that the focused application went away.
@@ -362,7 +373,7 @@ mod tests {
         assert!(client.ensure_session().is_none());
         assert_eq!(client.connection_attempts(), 1);
         // A second request inside the cooldown must not attempt another connection.
-        assert!(client.process_key(&KeyEvent::ch('a'), None).is_none());
+        assert!(client.process_key(&KeyEvent::ch('a'), None, None).is_none());
         assert_eq!(client.connection_attempts(), 1);
         assert!(!client.is_connected());
         assert!(client.session().is_none());
@@ -371,8 +382,8 @@ mod tests {
     #[test]
     fn requests_without_a_session_are_no_ops() {
         let mut client = unreachable_client();
-        assert!(client.trigger_live_convert(None).is_none());
-        assert!(client.select_candidate(0, None).is_none());
+        assert!(client.trigger_live_convert(None, None).is_none());
+        assert!(client.select_candidate(0, None, None).is_none());
         assert!(client.focus_out().is_none());
         assert!(client.reset().is_none());
         client.destroy_session();

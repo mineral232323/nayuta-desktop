@@ -120,23 +120,29 @@ fn real_conversion_live_converts_and_commits_over_the_socket() {
     let status = wait_for_engine(&mut client);
     assert!(status.engine_status.is_usable());
 
+    // Online learning is opt-in (Android v0.2.23 parity): turn it on through a live config
+    // update so the commit below is expected to train the thin layer.
+    let mut config = client.get_config().unwrap();
+    config.online_learning = true;
+    client.set_config(&config).unwrap();
+
     let session = client.create_session().unwrap();
     assert!(session > 0);
 
-    let mut update = client.process_key(session, &KeyEvent::ch('k'), None).unwrap();
+    let mut update = client.process_key(session, &KeyEvent::ch('k'), None, None).unwrap();
     assert!(update.handled);
-    update = client.process_key(session, &KeyEvent::ch('y'), None).unwrap();
+    update = client.process_key(session, &KeyEvent::ch('y'), None, None).unwrap();
     assert_eq!(update.live_convert_after_ms, None);
-    update = client.process_key(session, &KeyEvent::ch('o'), None).unwrap();
+    update = client.process_key(session, &KeyEvent::ch('o'), None, None).unwrap();
     assert_eq!(update.preedit[0].text, "きょ");
-    update = client.process_key(session, &KeyEvent::ch('u'), None).unwrap();
+    update = client.process_key(session, &KeyEvent::ch('u'), None, None).unwrap();
     assert_eq!(update.live_convert_after_ms, Some(500));
     assert_eq!(update.preedit.len(), 1);
     assert_eq!(update.preedit[0].text, "きょう");
 
     // The frontend timer fires: live conversion replaces the reading with a converted word.
     let live = client
-        .trigger_live_convert(session, Some(""))
+        .trigger_live_convert(session, Some(""), None)
         .unwrap();
     assert!(live.handled);
     let converted: String = live.preedit.iter().map(|span| span.text.as_str()).collect();
@@ -146,11 +152,11 @@ fn real_conversion_live_converts_and_commits_over_the_socket() {
 
     // Space enters segment conversion, Enter commits and learns.
     let update = client
-        .process_key(session, &KeyEvent::plain(KeyCode::Space), None)
+        .process_key(session, &KeyEvent::plain(KeyCode::Space), None, None)
         .unwrap();
     assert!(update.candidates.is_some(), "candidate window in segment mode");
     let update = client
-        .process_key(session, &KeyEvent::plain(KeyCode::Enter), None)
+        .process_key(session, &KeyEvent::plain(KeyCode::Enter), None, None)
         .unwrap();
     assert_eq!(update.commit_text.as_deref(), Some(converted.as_str()));
     assert!(update.preedit.is_empty());
@@ -185,6 +191,7 @@ fn shutdown_removes_the_socket_and_rejects_unknown_sessions() {
             session_id: session + 999,
             key: KeyEvent::ch('a'),
             surrounding_context: None,
+            surrounding_context_after: None,
         })
         .unwrap();
     assert!(matches!(response, Response::Error { .. }));
@@ -297,7 +304,7 @@ fn concurrent_clients_are_served_on_their_own_sessions() {
             .unwrap();
             let session = client.create_session().unwrap();
             let update = client
-                .process_key(session, &KeyEvent::ch('a'), None)
+                .process_key(session, &KeyEvent::ch('a'), None, None)
                 .unwrap();
             assert!(update.handled);
             assert_eq!(update.preedit[0].text, "あ");
@@ -460,7 +467,7 @@ fn config_persists_to_toml_and_updates_active_sessions_live() {
     wait_for_engine(&mut client);
 
     let session = client.create_session().unwrap();
-    let u = client.process_key(session, &KeyEvent::ch('a'), None).unwrap();
+    let u = client.process_key(session, &KeyEvent::ch('a'), None, None).unwrap();
     assert_eq!(u.live_convert_after_ms, Some(500));
     client.reset(session).unwrap();
 
@@ -482,7 +489,7 @@ fn config_persists_to_toml_and_updates_active_sessions_live() {
     assert_eq!(reloaded, cfg);
 
     // Already-open session reflects the new config immediately without recreating it.
-    let u2 = client.process_key(session, &KeyEvent::ch('a'), None).unwrap();
+    let u2 = client.process_key(session, &KeyEvent::ch('a'), None, None).unwrap();
     assert_eq!(u2.live_convert_after_ms, None);
     client.reset(session).unwrap();
 

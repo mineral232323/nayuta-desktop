@@ -23,6 +23,9 @@ pub const WANT: usize = 48;
 pub const MAX_SPAN_LEN: usize = 24;
 /// Number of dictionary candidates per span.
 pub const MAX_CANDIDATES: usize = 8;
+
+/// Candidate paths compared in one batch by the stage-2 Phase C refiner.
+pub const REFINER_TOP_K_PATHS: usize = 4;
 /// Maximum number of suggestions returned by `convert`.
 pub const MAX_SUGGESTIONS: usize = 9;
 /// Penalty (1/100 nat) for an unobserved bigram pair.
@@ -562,6 +565,71 @@ pub struct RefinerApplyResult {
     pub repaired_count: usize,
 }
 
+/// Numerically stable `log(sigmoid(x))` (Python `F.logsigmoid`).
+pub fn log_sigmoid(x: f32) -> f32 {
+    if x >= 0.0 {
+        -((1.0 + (-(x as f64)).exp()).ln()) as f32
+    } else {
+        x - ((1.0 + (x as f64).exp()).ln()) as f32
+    }
+}
+
+/// Phase C path-fusion score (`surface_refiner.fuse_path_scores`).
+///
+/// ```text
+/// score = -w_cost * base_cost + w_head * path_logit
+///       + w_err * Σ_w log σ(-err_logits[w])
+///       + w_cand * Σ_{w: valid_count>=2} log p(cand_pred[w])
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn fuse_path_score(
+    path: &[Arc],
+    span_cands: &[Vec<ArcCandidate>],
+    err_logits: &[f32],
+    cand_logits: &[Vec<f32>],
+    base_cost: f32,
+    path_logit: f32,
+    w_cost: f32,
+    w_head: f32,
+    w_err: f32,
+    w_cand: f32,
+) -> f32 {
+    let mut s_err = 0.0_f64;
+    let mut s_cand = 0.0_f64;
+    for (w, arc) in path.iter().enumerate() {
+        if let Some(err) = err_logits.get(w) {
+            s_err += f64::from(log_sigmoid(-*err));
+        }
+        let cands: &[ArcCandidate] = span_cands.get(w).map(Vec::as_slice).unwrap_or(&[]);
+        let Some(logits) = cand_logits.get(w) else {
+            continue;
+        };
+        let valid: Vec<usize> = (0..cands.len().min(logits.len()))
+            .filter(|j| !cands[*j].surface.trim().is_empty())
+            .collect();
+        if valid.len() < 2 {
+            continue;
+        }
+        let Some(pred) = cands.iter().position(|c| c.surface == arc.surface) else {
+            continue;
+        };
+        if !valid.contains(&pred) {
+            continue;
+        }
+        let max_logit = valid
+            .iter()
+            .map(|j| f64::from(logits[*j]))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let sum_exp: f64 = valid
+            .iter()
+            .map(|j| (f64::from(logits[*j]) - max_logit).exp())
+            .sum();
+        let log_sum_exp = max_logit + sum_exp.ln();
+        s_cand += f64::from(logits[pred]) - log_sum_exp;
+    }
+    -w_cost * base_cost + w_head * path_logit + w_err * s_err as f32 + w_cand * s_cand as f32
+}
+
 /// Applies the refiner output to `path` (`eval_surface_refiner.condition_surface` Pass 1).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_surface_refiner(
@@ -875,6 +943,118 @@ pub fn next_segment_index(current: usize, ambiguous: &[bool], beta_enabled: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_sigmoid_matches_the_reference_values() {
+        // log σ(0) = -ln 2, and each branch must stay finite far from zero.
+        assert!((log_sigmoid(0.0) + std::f32::consts::LN_2).abs() < 1e-6);
+        assert!((log_sigmoid(2.0) - (-(1.0_f64 + (-2.0_f64).exp()).ln()) as f32).abs() < 1e-6);
+        assert!((log_sigmoid(-2.0) - (-2.0 - (1.0_f64 + (-2.0_f64).exp()).ln()) as f32).abs() < 1e-6);
+        assert!(log_sigmoid(-100.0).is_finite());
+        assert!(log_sigmoid(100.0).is_finite());
+        assert!(log_sigmoid(-100.0) < -99.0);
+    }
+
+    #[test]
+    fn fuse_path_score_prefers_the_candidate_the_model_favours() {
+        let path = vec![Arc::new(0, 2, "今日", 1200)];
+        let span_cands = vec![vec![
+            ArcCandidate::new("今日", 1200),
+            ArcCandidate::new("京", 900),
+        ]];
+        // Same base cost and path logit: only the candidate logits differ.
+        let better = fuse_path_score(
+            &path,
+            &span_cands,
+            &[0.0],
+            &[vec![4.0, -1.0]],
+            12.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0.5,
+        );
+        let worse = fuse_path_score(
+            &path,
+            &span_cands,
+            &[0.0],
+            &[vec![-1.0, 4.0]],
+            12.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0.5,
+        );
+        assert!(better > worse);
+        // Without the candidate term the two paths would tie.
+        let tie_a = fuse_path_score(
+            &path,
+            &span_cands,
+            &[0.0],
+            &[vec![4.0, -1.0]],
+            12.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        let tie_b = fuse_path_score(
+            &path,
+            &span_cands,
+            &[0.0],
+            &[vec![-1.0, 4.0]],
+            12.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
+        assert!((tie_a - tie_b).abs() < 1e-6);
+
+        // A heavy base cost and a high error probability both drag the score down.
+        let costly = fuse_path_score(
+            &path,
+            &span_cands,
+            &[0.0],
+            &[vec![0.0, 0.0]],
+            100.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0.5,
+        );
+        let cheap = fuse_path_score(
+            &path,
+            &span_cands,
+            &[0.0],
+            &[vec![0.0, 0.0]],
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0.5,
+        );
+        assert!(cheap > costly);
+        let err = fuse_path_score(
+            &path,
+            &span_cands,
+            &[8.0],
+            &[vec![0.0, 0.0]],
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            0.5,
+            0.5,
+        );
+        assert!(err < cheap);
+    }
     use crate::dictionary::UNKNOWN_COST as DICT_UNKNOWN_COST;
 
     fn chars(s: &str) -> Vec<char> {

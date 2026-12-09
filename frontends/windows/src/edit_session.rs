@@ -27,6 +27,9 @@ use crate::text::{self, to_utf16};
 /// Number of UTF-16 code units read before the caret as surrounding context.
 const CONTEXT_UNITS: i32 = text::MAX_SURROUNDING_CHARS as i32;
 
+/// Number of UTF-16 code units read after the caret as the refiner's right context.
+const RIGHT_CONTEXT_UNITS: i32 = text::MAX_RIGHT_CONTEXT_CHARS as i32;
+
 /// Shared slot an edit session writes its result into, read by the caller right after
 /// `RequestEditSession` returned.
 pub type Slot<T> = Rc<RefCell<Option<T>>>;
@@ -176,12 +179,13 @@ fn insert_at_selection(ec: u32, context: &ITfContext, utf16: &[u16]) -> Result<(
 pub struct ReadContextSession {
     context: ITfContext,
     composition: Option<ITfRange>,
-    out: Slot<String>,
+    out: Slot<(String, String)>,
 }
 
 impl ReadContextSession {
-    /// Session reading up to 64 code units before `composition` (or the current selection).
-    pub fn new(context: &ITfContext, composition: Option<&ITfRange>) -> (Self, Slot<String>) {
+    /// Session reading up to 64 code units before `composition` (or the current selection) and
+    /// up to 32 code units after it, as `(before, after)`.
+    pub fn new(context: &ITfContext, composition: Option<&ITfRange>) -> (Self, Slot<(String, String)>) {
         let out = slot();
         (
             ReadContextSession {
@@ -205,7 +209,34 @@ impl ITfEditSession_Impl for ReadContextSession_Impl {
         shift_backward(ec, &anchor, -CONTEXT_UNITS, 0)?;
         unsafe { anchor.GetText(ec, 0, &mut units, &mut count)? };
         let count = (count as usize).min(units.len());
-        *self.out.borrow_mut() = Some(text::surrounding_from_utf16(&units[..count]));
+        let before = text::surrounding_from_utf16(&units[..count]);
+
+        // Mirror the read to the right of the caret for the stage-2 right context. A host that
+        // refuses the forward range simply yields no right context, which the daemon treats as
+        // "sentence end".
+        let after = match collapsed_end(ec, &anchor) {
+            Ok(end_anchor) => {
+                let mut right_units = vec![0u16; RIGHT_CONTEXT_UNITS as usize];
+                let mut right_count = 0u32;
+                match shift_forward(ec, &end_anchor, 0, RIGHT_CONTEXT_UNITS)
+                    .and_then(|()| unsafe { end_anchor.GetText(ec, 0, &mut right_units, &mut right_count) })
+                {
+                    Ok(()) => {
+                        let right_count = (right_count as usize).min(right_units.len());
+                        text::right_context_from_utf16(&right_units[..right_count])
+                    }
+                    Err(error) => {
+                        tracing::debug!(?error, "right-context read failed");
+                        String::new()
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(?error, "right-context anchor failed");
+                String::new()
+            }
+        };
+        *self.out.borrow_mut() = Some((before, after));
         Ok(())
     }
 }

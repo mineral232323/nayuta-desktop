@@ -52,7 +52,7 @@ sudo apt install "./nayuta_${ver}_amd64.deb"
 ## ドキュメント
 
 - [アーキテクチャ設計](docs/ARCHITECTURE.md)
-- [変換エンジン移植仕様 (v0.2.17 準拠)](docs/ENGINE_SPEC.md)
+- [変換エンジン移植仕様 (v0.2.23 準拠)](docs/ENGINE_SPEC.md)
 - [IPC プロトコル・セッション・C ABI 仕様](docs/PROTOCOL.md)
 - [Linux インストールガイド](docs/INSTALL_LINUX.md)
 - [Windows フロントエンド](frontends/windows/README.md)

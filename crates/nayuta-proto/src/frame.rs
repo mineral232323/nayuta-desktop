@@ -106,6 +106,7 @@ mod tests {
                 },
             },
             surrounding_context: Some("こんにちは".to_string()),
+            surrounding_context_after: Some("です".to_string()),
         };
         let mut buffer = Vec::new();
         write_frame(&mut buffer, &request).unwrap();

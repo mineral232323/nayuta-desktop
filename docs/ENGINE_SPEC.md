@@ -1,6 +1,6 @@
 # Nayuta Conversion Engine Specification (`nayuta-engine`)
 
-本仕様書は `~/products/Nayuta` (v0.2.17) の Kotlin 実装と **アルゴリズム・定数・バイナリ読み込み仕様を 100% 一致させる** ためのリファレンスである。
+本仕様書は `~/products/Nayuta` (v0.2.23) の Kotlin 実装と **アルゴリズム・定数・バイナリ読み込み仕様を 100% 一致させる** ためのリファレンスである。
 
 参照元ソース（すべて `~/products/Nayuta/android/app/src/main/java/com/nayuta/ime/converter/` 配下）:
 - `Converter.kt`
@@ -199,12 +199,23 @@ for a in path:
   - `k`: `8_usize`
   - `cand_len`: `12_usize`
   - `cls_id` / `sep_id` / `pad_id` / `mask_id` / `unk_id`（`vocab_type = "subword"` 時の特殊トークン ID 上書き）
-- エンコード (`encode_refiner_input` / `encode_refiner_input_with_vocab`):
-  - `[CLS] + encode_ctx(context, max_ctx) + [SEP] + s_0 + ... + s_{W-1} + [SEP]`
-  - 文脈の切り詰めは `char` 語彙なら末尾 `max_ctx` 文字、`subword` 語彙なら末尾 `max(2 * max_ctx, max_ctx)` 文字を分割した上で末尾 `max_ctx` トークン。
+  - Phase B/C 関連（未設定なら下記の既定値、ONNX の入出力名からも自動判定）:
+    - `has_reading_emb`: `read_ids` / `read_mask` を受けるモデルか（既定 `false`）
+    - `max_read_len`: `16_usize`（読み埋め込みの最大トークン数）
+    - `mid_no_sep`: 文途中で `[SEP]` を省くモデルか（既定 `false`）
+    - `max_right_ctx`: `16_usize`（右文脈の最大トークン数）
+    - `has_path_head`: `path_logits` を返すモデルか（既定 `false`）
+    - `path_w_cost` / `path_w_head` / `path_w_err` / `path_w_cand`: `1.0 / 1.0 / 0.5 / 0.5`
+- エンコード (`encode_refiner_input_full`、Android v0.2.23 の `encode_refiner_input` と一致):
+  - `[CLS] + encode_ctx(context, max_ctx) + [SEP] + s_0 + ... + s_{W-1} + [SEP] + encode_right_ctx(right_context, max_right_ctx) + [SEP]`
+  - `mid_no_sep` かつ文脈が空でなく文末終端文字（`。．.！!？?…\n`）で終わらないときは、左/右の `[SEP]` を省いて文節へ直結する（右文脈側は**先頭**が終端文字のときに `[SEP]` を入れる）。
+  - 文脈の切り詰めは `char` 語彙なら末尾 `max_ctx` 文字、`subword` 語彙なら末尾 `max(2 * max_ctx, max_ctx)` 文字を分割した上で末尾 `max_ctx` トークン。右文脈は先頭側で同じ規則（`encode_right_context`）。
   - 各文節 `w` が空表記なら `[UNK]` 1 トークンを挿入し、`1 <= starts[w] < ends[w] <= seq_len - 1` を保証。
-  - `cand_ids`: `[1, W, K, cand_len]` を `vocab.pad` で初期化、`cand_mask`: `0` で初期化し有効文字に `1`。
-- 出力: `"err_logits"` → `err_probs[w] = sigmoid(err_logits[w])`, `"cand_logits"` → `[W][K]`。
+  - `cand_ids`: `[B, W, K, cand_len]` を `vocab.pad` で初期化、`cand_mask`: `0` で初期化し有効文字に `1`。
+  - `read_ids` / `read_mask`: `[B, W, max_read_len]`（`has_reading_emb` のときだけ）。読みを先頭 `max_read_len` トークンまで詰める。
+- バッチ（Phase C・`collate_refiner_batch`）: 上位 `REFINER_TOP_K_PATHS = 4` 経路を 1 回の forward にまとめる。
+  `input_ids` は `pad`、それ以外は `0` でパディングし、`starts` / `ends` は経路ごとの文節数でずらす。
+- 出力: `"err_logits"` → `err_probs[w] = sigmoid(err_logits[w])`, `"cand_logits"` → `[W][K]`、`has_path_head` なら `"path_logits"` → `path_logit`（未搭載時 `0.0`）。
 - 統合ロジック（`Lattice.kt` 430–603 行と完全一致）:
   - 定数: `REFINER_TAU_ERR_APPLY = 0.15`, `REFINER_TAU_MARGIN = 0.0`, `REFINER_AMBIGUITY_ERR_THRESHOLD = 0.25`, `REFINER_DEFAULT_LOGP = -6.0`。
   - `build_refiner_span_candidates`: 辞書候補をコスト昇順で最大 `max_candidates` 件取り、`chosen.surface` が無ければ末尾を差し替え/追加。
@@ -215,13 +226,16 @@ for a in path:
   - `apply_surface_refiner`:
     - `fused[j] = s1[j] + gamma_cand * cand_logits[w][j]`
     - スキップ条件: `arc.cost == user_cost` / 有効候補数 < 2 / `p_err < tau_err_apply` / `fused[best_j] - fused[cur_j] < tau_margin`。
-    - 修正があれば修正経路を 1 位に挿入（表記重複除去）。
+  - `fuse_path_score`（Phase C・`surface_refiner.fuse_path_scores` と一致）:
+    - `score = -w_cost * base_cost + w_head * path_logit + w_err * Σ_w log σ(-err_logits[w]) + w_cand * Σ_{w: 有効候補数 >= 2} log p(cand_pred[w])`
+    - `base_cost = cost_centi / 100.0`。上位 `REFINER_TOP_K_PATHS` 経路のうち `score` 最大の経路を採用する。
+    - 採用経路が 1 位でない、または修正が入った場合はその経路を 1 位に挿入（表記重複除去）。
 
 ---
 
 ## 6. Segments, Ambiguity & `candidates_for`
 
-### `segments(reading, context)`
+### `segments(reading, context, right_context)`
 1. `ranked_paths_with_logp` の 1 位経路 `best` の各 `Arc` ごとに `Segment` を生成。
 2. `build_segment_candidates` の優先順（重複除去）:
    - `chosen_surface`（**必ず 0 番目**）
@@ -247,28 +261,42 @@ for a in path:
 
 ## 7. Online Learning & User Dictionary
 
-### `OnlineLearner`
-- 定数: `LR = 3.0_f32`, `WEIGHT_DECAY = 1e-4_f32`, `MAX_ABS = 5.0_f32`。
+### `OnlineLearner`（Android v0.2.23 準拠）
+- 定数: `LR = 0.1_f32`, `WEIGHT_DECAY = 1e-3_f32`, `MAX_ABS = 1.0_f32`, `ALGO_VERSION = 2`
+  （旧 `3.0 / 1e-4 / 5.0` は学習が暴走しスコアを恒久的に歪めたため引き下げ）。
+- 学習は設定 `online_learning` が有効なときだけ動く（**既定はオフ**）。
 - `learn(context, reading, candidates, chosen)`:
-  - `candidates.len() > MAX_CANDIDATES` の場合は何もしない。
+  - `candidates.len() < 2` または `> MAX_CANDIDATES` の場合は何もしない。
   - `phi_for_span` で `logits`, `extra`, `phi` を取得し、`probs = softmax(logits + extra)` を計算。
   - `grad[d] = sum_k ((if k == chosen { probs[k] - 1.0 } else { probs[k] }) * phi[k][d])`
   - `w[d] = (w[d] - LR * (grad[d] + WEIGHT_DECAY * w[d])).clamp(-MAX_ABS, MAX_ABS)`
   - `update_count += 1`、JSON ファイルへアトミック保存（temp file + rename）。
-- JSON フォーマット（Android 版と完全互換）:
+- 世代管理:
+  - `algoVersion` が現行 `ALGO_VERSION` 未満の状態は読み込み時にゼロ初期化して保存し直す
+    （旧 LR 時代の重みを引き継がない）。
+  - `sync_model_signature(scorer-<size>)`: 搭載 `scorer.onnx` が差し替わっていたら重みを破棄。
+    旧モデルの特徴空間で学習した `w` が新モデルのスコアを歪めるのを防ぐ。
+- JSON フォーマット（Android 版と完全互換。`algoVersion` / `modelSignature` は追加項目）:
   ```json
   {
     "type": "nayuta-online-learner",
     "version": 1,
     "hidden": 384,
     "updateCount": 12,
-    "w": [0.0, ...]
+    "w": [0.0, ...],
+    "algoVersion": 2,
+    "modelSignature": "scorer-1234567"
   }
   ```
 
 ### `UserDictionary`
 - TSV 形式 `reading\tsurface\n` をデータディレクトリ `user_dict.tsv` にアトミック保存。
 - 新規追加時は先頭（最優先）に挿入、同一 `(reading, surface)` は重複登録しない。
+- 自動登録（`auto_user_dict`）は `should_auto_learn_user_word` が真のときだけ行う:
+  システム辞書・数詞・英語辞書に既存の語と読みそのものは覚えない（同音異義語の固定化を防ぐ）。
+- `prune_once(flag, pred)`: アップグレード時に 1 回だけ該当エントリを掃除する。
+  - フラグは `user_dict.tsv.flags` に記録し、ユーザーが後から登録し直した語は残す。
+  - `pruned_auto_homophones_v1`: 旧バージョンが自動登録したシステム辞書内の一般語を除去。
 
 ---
 
