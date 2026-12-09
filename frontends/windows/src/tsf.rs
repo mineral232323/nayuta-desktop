@@ -1265,7 +1265,7 @@ fn commit_and_clear(state: &Rc<RefCell<ServiceState>>, context: &ITfContext, com
     let sent = match state.try_borrow_mut() {
         Ok(mut state) if commit && state.client.session().is_some() => state
             .client
-            .process_key(&KeyEvent::plain(KeyCode::Enter), None),
+            .process_key(&KeyEvent::plain(KeyCode::Enter), None, None),
         Ok(mut state) => state.client.reset(),
         Err(_) => None,
     };
