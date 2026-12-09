@@ -9,8 +9,10 @@ use std::sync::OnceLock;
 
 pub use learner::{OnlineLearner, OnlineLearnerState};
 pub use refiner::{
-    encode_refiner_input, encode_refiner_input_with_vocab, EncodedRefinerInput, RefinerOutput,
-    RefinerVocab, SurfaceRefiner, VOCAB_TYPE_CHAR, VOCAB_TYPE_SUBWORD,
+    collate_refiner_batch, encode_refiner_input, encode_refiner_input_full,
+    encode_refiner_input_with_vocab, CollatedRefinerBatch, EncodedRefinerInput, RefinerInputOptions,
+    RefinerOutput, RefinerPathRequest, RefinerVocab, SurfaceRefiner, VOCAB_TYPE_CHAR,
+    VOCAB_TYPE_SUBWORD,
 };
 pub use scorer::{
     BertScorer, PhiResult, SpanRequest, MAX_CANDIDATES, MAX_CTX, MAX_READ, MAX_SURF,

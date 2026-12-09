@@ -203,6 +203,7 @@ impl Shared {
         if let Some(engine) = self.engine() {
             engine.set_english_enabled(sanitized.english_conversion);
             engine.set_surface_refiner_enabled(sanitized.surface_refiner);
+            engine.set_online_learning_enabled(sanitized.online_learning);
         }
         Ok(sanitized)
     }
@@ -318,6 +319,7 @@ impl Shared {
                 session_id,
                 key,
                 surrounding_context,
+                surrounding_context_after,
             } => {
                 let Some(session) = self.session(*session_id) else {
                     return (unknown_session(*session_id), false);
@@ -329,6 +331,7 @@ impl Shared {
                 let update = session.process_key(
                     key,
                     surrounding_context.as_deref(),
+                    surrounding_context_after.as_deref(),
                     converter,
                     status,
                 );
@@ -337,6 +340,7 @@ impl Shared {
             Request::TriggerLiveConvert {
                 session_id,
                 surrounding_context,
+                surrounding_context_after,
             } => {
                 let Some(session) = self.session(*session_id) else {
                     return (unknown_session(*session_id), false);
@@ -347,6 +351,7 @@ impl Shared {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let update = session.trigger_live_convert(
                     surrounding_context.as_deref(),
+                    surrounding_context_after.as_deref(),
                     converter,
                     status,
                 );
@@ -356,6 +361,7 @@ impl Shared {
                 session_id,
                 index,
                 surrounding_context,
+                surrounding_context_after,
             } => {
                 let Some(session) = self.session(*session_id) else {
                     return (unknown_session(*session_id), false);
@@ -366,6 +372,7 @@ impl Shared {
                 let update = session.select_candidate(
                     *index,
                     surrounding_context.as_deref(),
+                    surrounding_context_after.as_deref(),
                     converter,
                 );
                 (Response::Ui(update), false)
@@ -755,17 +762,21 @@ fn start_engine_load(
     let spawned = std::thread::Builder::new()
         .name("nayuta-engine-load".to_string())
         .spawn(move || {
+            let cfg = loader.current_config();
             let engine_config = EngineConfig {
                 assets_dir: config.assets.clone(),
                 data_dir: config.data.clone(),
                 intra_threads: Some(config.intra_threads.unwrap_or(intra_threads)),
+                // The learner only loads when the user enabled it, so read the setting before
+                // opening the engine.
+                online_learning_enabled: Some(cfg.online_learning),
                 ..EngineConfig::default()
             };
             match NayutaEngine::open(engine_config) {
                 Ok(engine) => {
-                    let cfg = loader.current_config();
                     engine.set_english_enabled(cfg.english_conversion);
                     engine.set_surface_refiner_enabled(cfg.surface_refiner);
+                    engine.set_online_learning_enabled(cfg.online_learning);
                     let status = if engine.has_scorer() {
                         EngineStatus::Ready
                     } else {

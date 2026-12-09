@@ -203,6 +203,29 @@ impl UnigramVocab {
         }
     }
 
+    /// Encodes the leading right context, truncated to at most `max_right_ctx` subword tokens.
+    ///
+    /// Keeps up to `max(2 * max_right_ctx, max_right_ctx)` leading codepoints before Viterbi
+    /// segmentation, then trims the resulting token sequence to its leading `max_right_ctx` ids.
+    /// Mirrors Android's `UnigramVocab.encodeRightContext` / `surface_refiner.encode_right_ctx`.
+    pub fn encode_right_context(&self, right_ctx: &str, max_right_ctx: usize) -> Vec<i64> {
+        if right_ctx.is_empty() || max_right_ctx == 0 {
+            return Vec::new();
+        }
+        let keep = max_right_ctx.saturating_mul(2).max(max_right_ctx);
+        let cps: Vec<char> = right_ctx
+            .chars()
+            .map(|c| if c == ' ' { METASPACE } else { c })
+            .collect();
+        let head = if cps.len() > keep { &cps[..keep] } else { &cps[..] };
+        let ids = self.encode_codepoints(head);
+        if ids.len() > max_right_ctx {
+            ids[..max_right_ctx].to_vec()
+        } else {
+            ids
+        }
+    }
+
     fn encode_codepoints(&self, cps: &[char]) -> Vec<i64> {
         let n = cps.len();
         if n == 0 {

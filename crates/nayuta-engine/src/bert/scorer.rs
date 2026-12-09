@@ -125,6 +125,18 @@ impl BertScorer {
         self.has_w && self.has_extra && self.has_phi
     }
 
+    /// Generation identifier of the loaded `scorer.onnx` (`scorer-<size>`).
+    ///
+    /// Online-learning weights are tied to the scorer's embedding space, so this signature lets
+    /// the learner drop weights learned against a previous model (Android's
+    /// `BertScorer.modelSignature`).
+    pub fn model_signature(&self) -> String {
+        let size = std::fs::metadata(&self.model)
+            .map(|meta| meta.len())
+            .unwrap_or_default();
+        format!("scorer-{size}")
+    }
+
     /// Dimension of the online-learning weight vector.
     pub fn hidden(&self) -> usize {
         self.hidden

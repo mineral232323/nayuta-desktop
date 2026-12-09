@@ -66,6 +66,8 @@ namespace {
 
 /// Characters of already-confirmed text sent as surrounding context (`docs/PROTOCOL.md` §2).
 constexpr std::size_t kMaxSurroundingChars = 64;
+/// Characters of already-confirmed text after the cursor (stage-2 right context).
+constexpr std::size_t kMaxRightContextChars = 32;
 /// Never retry the daemon connection more often than this while it is unavailable.
 constexpr std::uint64_t kReconnectDelayMs = 2000;
 /// Candidates per page when the daemon does not say otherwise.
@@ -227,6 +229,34 @@ std::string surroundingContext(const fcitx::SurroundingText &surrounding) {
     ++chars;
   }
   return full.substr(begin, cursor - begin);
+}
+
+/// Confirmed text after the cursor, cut to 32 codepoints and stopped at the line break.
+std::string rightContext(const fcitx::SurroundingText &surrounding) {
+  if (!surrounding.isValid()) {
+    return {};
+  }
+  const std::string &full = surrounding.text();
+  const std::size_t cursor =
+      std::min(byteOffsetForCodepoint(full, surrounding.cursor()), full.size());
+  std::string out;
+  std::size_t bytes = cursor;
+  std::size_t chars = 0;
+  while (bytes < full.size() && chars < kMaxRightContextChars) {
+    const unsigned char lead = static_cast<unsigned char>(full[bytes]);
+    if (lead == '\n' || lead == '\r') {
+      break;
+    }
+    std::size_t next = bytes + 1;
+    while (next < full.size() &&
+           (static_cast<unsigned char>(full[next]) & 0xC0) == 0x80) {
+      ++next;
+    }
+    out.append(full, bytes, next - bytes);
+    bytes = next;
+    ++chars;
+  }
+  return out;
 }
 
 /// Translates one fcitx5 key event; `false` means "key is not for the IME".
@@ -574,8 +604,10 @@ void NayutaEngine::keyEvent(const fcitx::InputMethodEntry & /*entry*/,
     }
   }
   const std::string context = surroundingContext(inputContext->surroundingText());
+  const std::string contextAfter = rightContext(inputContext->surroundingText());
   UiUpdatePtr update = wrapUpdate(nayuta_session_process_key(
-      client, state->session, key, context.empty() ? nullptr : context.c_str()));
+      client, state->session, key, context.empty() ? nullptr : context.c_str(),
+      contextAfter.empty() ? nullptr : contextAfter.c_str()));
   if (!update || !update->ok) {
     Connection::instance().invalidate();
     resetSession(state);
@@ -598,9 +630,11 @@ void NayutaEngine::selectCandidate(fcitx::InputContext *inputContext,
     return;
   }
   const std::string context = surroundingContext(inputContext->surroundingText());
+  const std::string contextAfter = rightContext(inputContext->surroundingText());
   UiUpdatePtr update = wrapUpdate(nayuta_session_select_candidate(
       client, state->session, index,
-      context.empty() ? nullptr : context.c_str()));
+      context.empty() ? nullptr : context.c_str(),
+      contextAfter.empty() ? nullptr : contextAfter.c_str()));
   if (!update || !update->ok) {
     Connection::instance().invalidate();
     resetSession(state);
@@ -797,8 +831,10 @@ void NayutaEngine::onLiveTimer() {
     return;
   }
   const std::string context = surroundingContext(inputContext->surroundingText());
+  const std::string contextAfter = rightContext(inputContext->surroundingText());
   UiUpdatePtr update = wrapUpdate(nayuta_session_trigger_live_convert(
-      client, state->session, context.empty() ? nullptr : context.c_str()));
+      client, state->session, context.empty() ? nullptr : context.c_str(),
+      contextAfter.empty() ? nullptr : contextAfter.c_str()));
   if (!update || !update->ok) {
     Connection::instance().invalidate();
     resetSession(state);

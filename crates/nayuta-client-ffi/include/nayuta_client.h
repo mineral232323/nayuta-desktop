@@ -184,19 +184,21 @@ uint64_t nayuta_session_create(NayutaClient *client);
 void nayuta_session_destroy(NayutaClient *client, uint64_t session_id);
 
 /*
- Sends one key press. `surrounding_context` may be `NULL`.
+ Sends one key press. `surrounding_context` / `surrounding_context_after` may be `NULL`.
  */
 NayutaUiUpdate *nayuta_session_process_key(NayutaClient *client,
                                            uint64_t session_id,
                                            NayutaKeyEvent key,
-                                           const char *surrounding_context);
+                                           const char *surrounding_context,
+                                           const char *surrounding_context_after);
 
 /*
  Fires the frontend live-conversion timer.
  */
 NayutaUiUpdate *nayuta_session_trigger_live_convert(NayutaClient *client,
                                                     uint64_t session_id,
-                                                    const char *surrounding_context);
+                                                    const char *surrounding_context,
+                                                    const char *surrounding_context_after);
 
 /*
  Selects a candidate directly (mouse click).
@@ -204,7 +206,8 @@ NayutaUiUpdate *nayuta_session_trigger_live_convert(NayutaClient *client,
 NayutaUiUpdate *nayuta_session_select_candidate(NayutaClient *client,
                                                 uint64_t session_id,
                                                 size_t index,
-                                                const char *surrounding_context);
+                                                const char *surrounding_context,
+                                                const char *surrounding_context_after);
 
 /*
  Reports that the application lost focus.

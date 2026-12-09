@@ -15,6 +15,9 @@ use crate::types::{char_len, IBusLookupTable, IBusText};
 /// How many characters of confirmed text before the cursor are sent as surrounding context.
 pub const MAX_SURROUNDING_CHARS: usize = 64;
 
+/// How many characters of confirmed text after the cursor are sent as right context.
+pub const MAX_RIGHT_CONTEXT_CHARS: usize = 32;
+
 /// One pending live-conversion timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveRequest {
@@ -30,6 +33,7 @@ pub struct EngineHandler<B: Backend, S: EventSink> {
     sink: S,
     session: Option<SessionId>,
     surrounding: Option<String>,
+    surrounding_after: Option<String>,
     live_generation: u64,
     live_armed: Option<u32>,
     preedit_visible: bool,
@@ -48,6 +52,7 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             sink,
             session: None,
             surrounding: None,
+            surrounding_after: None,
             live_generation: 0,
             live_armed: None,
             preedit_visible: false,
@@ -109,15 +114,30 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
         let before: Vec<char> = text.chars().take(cursor).collect();
         let start = before.len().saturating_sub(MAX_SURROUNDING_CHARS);
         self.surrounding = Some(before[start..].iter().collect());
+        // The refiner also sees what follows the cursor, up to the end of the line.
+        self.surrounding_after = Some(
+            text.chars()
+                .skip(cursor)
+                .take_while(|c| *c != '\n' && *c != '\r')
+                .take(MAX_RIGHT_CONTEXT_CHARS)
+                .collect(),
+        );
     }
 
     /// Forgets the surrounding text (focus moved to unknown ground).
     pub fn clear_surrounding_text(&mut self) {
         self.surrounding = None;
+        self.surrounding_after = None;
     }
 
     fn context(&self) -> Option<String> {
         self.surrounding.clone()
+    }
+
+    fn context_after(&self) -> Option<String> {
+        self.surrounding_after
+            .clone()
+            .filter(|value| !value.is_empty())
     }
 
     fn ensure_session(&mut self) -> Option<SessionId> {
@@ -169,9 +189,10 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             return false;
         };
         let context = self.context();
+        let context_after = self.context_after();
         let Some(update) = self
             .backend
-            .process_key(session, key, context.as_deref())
+            .process_key(session, key, context.as_deref(), context_after.as_deref())
         else {
             self.fail();
             return false;
@@ -226,9 +247,10 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             return false;
         };
         let context = self.context();
+        let context_after = self.context_after();
         let Some(update) = self
             .backend
-            .trigger_live_convert(session, context.as_deref())
+            .trigger_live_convert(session, context.as_deref(), context_after.as_deref())
         else {
             self.fail();
             return false;
@@ -244,9 +266,15 @@ impl<B: Backend, S: EventSink> EngineHandler<B, S> {
             return false;
         };
         let context = self.context();
+        let context_after = self.context_after();
         let Some(update) = self
             .backend
-            .select_candidate(session, index as usize, context.as_deref())
+            .select_candidate(
+                session,
+                index as usize,
+                context.as_deref(),
+                context_after.as_deref(),
+            )
         else {
             self.fail();
             return false;
@@ -438,6 +466,7 @@ mod tests {
         sessions: usize,
         destroyed: Vec<SessionId>,
         surrounding: Vec<Option<String>>,
+        surrounding_after: Vec<Option<String>>,
     }
 
     impl MockBackend {
@@ -468,10 +497,13 @@ mod tests {
             _session: SessionId,
             key: &KeyEvent,
             surrounding_context: Option<&str>,
+            surrounding_context_after: Option<&str>,
         ) -> Option<UiUpdate> {
             self.keys.push(key.clone());
             self.surrounding
                 .push(surrounding_context.map(str::to_owned));
+            self.surrounding_after
+                .push(surrounding_context_after.map(str::to_owned));
             self.next()
         }
 
@@ -479,9 +511,12 @@ mod tests {
             &mut self,
             _session: SessionId,
             surrounding_context: Option<&str>,
+            surrounding_context_after: Option<&str>,
         ) -> Option<UiUpdate> {
             self.surrounding
                 .push(surrounding_context.map(str::to_owned));
+            self.surrounding_after
+                .push(surrounding_context_after.map(str::to_owned));
             self.live_updates.pop_front().flatten()
         }
 
@@ -490,6 +525,7 @@ mod tests {
             _session: SessionId,
             index: usize,
             _surrounding_context: Option<&str>,
+            _surrounding_context_after: Option<&str>,
         ) -> Option<UiUpdate> {
             self.selected.push(index);
             Some(UiUpdate::passthrough().handled(true))
@@ -765,6 +801,33 @@ mod tests {
         handler.set_surrounding_text("今日はいい天気", 3);
         handler.process_keyval(u32::from(b'i'), 0);
         assert_eq!(handler.backend.surrounding[1].as_deref(), Some("今日は"));
+    }
+
+    #[test]
+    fn right_context_is_the_text_after_the_cursor_up_to_the_line_break() {
+        let mut handler = handler(MockBackend::with_updates([
+            UiUpdate::passthrough(),
+            UiUpdate::passthrough(),
+        ]));
+        handler.set_surrounding_text("今日は/いい天気\nあした", 3);
+        handler.process_keyval(u32::from(b'a'), 0);
+        assert_eq!(
+            handler.backend.surrounding_after[0].as_deref(),
+            Some("/いい天気"),
+            "the right context stops at the newline"
+        );
+
+        // Only the first 32 characters are sent.
+        let long: String = std::iter::repeat_n("う", MAX_RIGHT_CONTEXT_CHARS + 8).collect();
+        handler.set_surrounding_text(&long, 0);
+        handler.process_keyval(u32::from(b'i'), 0);
+        assert_eq!(
+            handler.backend.surrounding_after[1]
+                .as_deref()
+                .map(str::chars)
+                .map(Iterator::count),
+            Some(MAX_RIGHT_CONTEXT_CHARS)
+        );
     }
 
     #[test]

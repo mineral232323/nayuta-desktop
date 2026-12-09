@@ -596,14 +596,19 @@ impl ITfKeyEventSink_Impl for NayutaTextService_Impl {
         };
 
         let surrounding = read_surrounding(&self.state, &context);
+        let context_before = surrounding.as_ref().map(|(before, _)| before.as_str());
+        let context_after = surrounding.as_ref().map(|(_, after)| after.as_str());
         tracing::trace!(
-            context_chars = surrounding.as_deref().map_or(0, str::len),
+            context_chars = context_before.map_or(0, str::len),
+            right_context_chars = context_after.map_or(0, str::len),
             "OnKeyDown: surrounding context read"
         );
         let update = match self.state.try_borrow_mut() {
             Ok(mut state) => {
                 state.context = Some(context.clone());
-                state.client.process_key(&key, surrounding.as_deref())
+                state
+                    .client
+                    .process_key(&key, context_before, context_after)
             }
             Err(_) => {
                 tracing::debug!("OnKeyDown: state borrowed before daemon call; passing through");
@@ -864,8 +869,11 @@ fn translated_char(vk: u16) -> Option<char> {
     char::from_u32(u32::from(buffer[0]))
 }
 
-/// Reads the text before the composition (or before the caret) for context-aware conversion.
-fn read_surrounding(state: &Rc<RefCell<ServiceState>>, context: &ITfContext) -> Option<String> {
+/// Reads the text before and after the composition (or the caret) for context-aware conversion.
+fn read_surrounding(
+    state: &Rc<RefCell<ServiceState>>,
+    context: &ITfContext,
+) -> Option<(String, String)> {
     let (composition_range, tid) = match state.try_borrow() {
         Ok(state) => (
             state
@@ -992,8 +1000,12 @@ fn select_candidate(state: &Rc<RefCell<ServiceState>>, index: usize) {
         Err(_) => return,
     };
     let surrounding = read_surrounding(state, &context);
+    let context_before = surrounding.as_ref().map(|(before, _)| before.as_str());
+    let context_after = surrounding.as_ref().map(|(_, after)| after.as_str());
     let update = match state.try_borrow_mut() {
-        Ok(mut state) => state.client.select_candidate(index, surrounding.as_deref()),
+        Ok(mut state) => state
+            .client
+            .select_candidate(index, context_before, context_after),
         Err(_) => return,
     };
     if let Some(update) = update {
@@ -1013,8 +1025,12 @@ fn live_timer_fired(weak: &Weak<RefCell<ServiceState>>) {
         return;
     };
     let surrounding = read_surrounding(&state, &context);
+    let context_before = surrounding.as_ref().map(|(before, _)| before.as_str());
+    let context_after = surrounding.as_ref().map(|(_, after)| after.as_str());
     let update = match state.try_borrow_mut() {
-        Ok(mut state) => state.client.trigger_live_convert(surrounding.as_deref()),
+        Ok(mut state) => state
+            .client
+            .trigger_live_convert(context_before, context_after),
         Err(_) => return,
     };
     if let Some(update) = update {
@@ -1249,7 +1265,7 @@ fn commit_and_clear(state: &Rc<RefCell<ServiceState>>, context: &ITfContext, com
     let sent = match state.try_borrow_mut() {
         Ok(mut state) if commit && state.client.session().is_some() => state
             .client
-            .process_key(&KeyEvent::plain(KeyCode::Enter), None),
+            .process_key(&KeyEvent::plain(KeyCode::Enter), None, None),
         Ok(mut state) => state.client.reset(),
         Err(_) => None,
     };

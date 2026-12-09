@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::NayutaConfig;
 
 /// Version of the wire protocol. Sent in [`Request::Hello`].
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Largest accepted `postcard` payload, in bytes. Larger frames are rejected and the connection
 /// dropped.
@@ -153,17 +153,25 @@ pub enum Request {
         key: KeyEvent,
         /// Already-confirmed text before the cursor (the frontend may cut this to ~64 chars).
         surrounding_context: Option<String>,
+        /// Already-confirmed text after the cursor (cut to ~32 chars); feeds the stage-2
+        /// refiner's right context and is empty for secure input fields.
+        #[serde(default)]
+        surrounding_context_after: Option<String>,
     },
     /// Called by the frontend one-shot timer once the live-conversion delay elapsed.
     TriggerLiveConvert {
         session_id: SessionId,
         surrounding_context: Option<String>,
+        #[serde(default)]
+        surrounding_context_after: Option<String>,
     },
     /// Candidate picked by mouse click or direct selection.
     SelectCandidate {
         session_id: SessionId,
         index: usize,
         surrounding_context: Option<String>,
+        #[serde(default)]
+        surrounding_context_after: Option<String>,
     },
     FocusOut {
         session_id: SessionId,

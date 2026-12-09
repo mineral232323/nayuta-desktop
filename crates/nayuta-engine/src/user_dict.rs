@@ -140,6 +140,56 @@ impl UserDictionary {
         out
     }
 
+    /// Removes entries once per `flag`, persisting the applied flag beside the dictionary.
+    ///
+    /// Mirrors Android's `UserDictionary.pruneOnceIf`: the cleanup runs a single time so a user
+    /// who re-adds an entry later keeps it.
+    pub fn prune_once<F>(&mut self, flag: &str, mut should_remove: F) -> Result<usize>
+    where
+        F: FnMut(&str, &str) -> bool,
+    {
+        let flags_path = self.flags_path();
+        let applied = std::fs::read_to_string(&flags_path).unwrap_or_default();
+        if applied.lines().any(|line| line.trim() == flag) {
+            return Ok(0);
+        }
+        let mut removed = 0usize;
+        self.entries.retain(|reading, surfaces| {
+            surfaces.retain(|surface| {
+                if should_remove(reading, surface) {
+                    removed += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            !surfaces.is_empty()
+        });
+        if removed > 0 {
+            self.save()?;
+        }
+        let mut flags = applied;
+        if !flags.is_empty() && !flags.ends_with('\n') {
+            flags.push('\n');
+        }
+        flags.push_str(flag);
+        flags.push('\n');
+        if let Some(parent) = flags_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| EngineError::io(parent, e))?;
+            }
+        }
+        std::fs::write(&flags_path, flags).map_err(|e| EngineError::io(&flags_path, e))?;
+        Ok(removed)
+    }
+
+    /// Sidecar file recording the one-shot cleanups already applied.
+    fn flags_path(&self) -> PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".flags");
+        PathBuf::from(name)
+    }
+
     /// Total number of `(reading, surface)` pairs.
     pub fn len(&self) -> usize {
         self.entries.values().map(Vec::len).sum()
@@ -337,6 +387,47 @@ mod tests {
         // Importing the same file again changes nothing.
         assert_eq!(dict.import_tsv(tsv), 0);
         assert_eq!(dict.len(), 3);
+    }
+
+    #[test]
+    fn prune_once_removes_entries_only_the_first_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_dict.tsv");
+        let mut dict = UserDictionary::open(&path).unwrap();
+        dict.add("きょう", "京");
+        dict.add("きょう", "強");
+        dict.add("たろう", "太郎");
+        dict.save().unwrap();
+
+        let removed = dict
+            .prune_once("homophones", |reading, surface| {
+                reading == "きょう" && surface == "京"
+            })
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(
+            dict.entries("きょう"),
+            vec!["強".to_string()],
+            "the unknown word survives"
+        );
+        assert!(path.with_extension("tsv.flags").exists());
+
+        // Re-adding the entry must not be undone by a second run of the same cleanup.
+        dict.add("きょう", "京");
+        let removed = dict
+            .prune_once("homophones", |reading, surface| {
+                reading == "きょう" && surface == "京"
+            })
+            .unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(dict.entries("きょう").len(), 2);
+
+        // A fresh dictionary on the same files also remembers the flag.
+        let mut reopened = UserDictionary::open(&path).unwrap();
+        let removed = reopened
+            .prune_once("homophones", |_, _| true)
+            .unwrap();
+        assert_eq!(removed, 0);
     }
 
     #[test]

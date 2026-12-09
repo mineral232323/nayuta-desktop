@@ -151,6 +151,7 @@ fn user_dictionary_and_online_learning_round_trip() {
         let reopened = NayutaEngine::open(EngineConfig {
             assets_dir: Some(engine.assets_dir().to_path_buf()),
             data_dir: Some(data.path().to_path_buf()),
+            online_learning_enabled: Some(true),
             ..EngineConfig::default()
         })
         .unwrap();

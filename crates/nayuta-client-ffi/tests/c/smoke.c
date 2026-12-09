@@ -71,16 +71,16 @@ int main(void) {
     key.ctrl = false;
     key.alt = false;
     key.super_key = false;
-    consume_update(nayuta_session_process_key(client, session, key, "context"));
+    consume_update(nayuta_session_process_key(client, session, key, "context", "です"));
 
     NayutaKeyEvent space = make_key(NAYUTA_KEY_SPACE, 0);
-    consume_update(nayuta_session_process_key(client, session, space, NULL));
+    consume_update(nayuta_session_process_key(client, session, space, NULL, NULL));
 
     NayutaKeyEvent enter = make_key(NAYUTA_KEY_ENTER, 0);
-    consume_update(nayuta_session_process_key(client, session, enter, NULL));
+    consume_update(nayuta_session_process_key(client, session, enter, NULL, NULL));
 
-    consume_update(nayuta_session_trigger_live_convert(client, session, NULL));
-    consume_update(nayuta_session_select_candidate(client, session, 0, NULL));
+    consume_update(nayuta_session_trigger_live_convert(client, session, NULL, NULL));
+    consume_update(nayuta_session_select_candidate(client, session, 0, NULL, NULL));
     consume_update(nayuta_session_focus_out(client, session));
     consume_update(nayuta_session_reset(client, session));
 
@@ -91,9 +91,9 @@ int main(void) {
     /* Every entry point must accept NULL. */
     nayuta_client_free(NULL);
     nayuta_session_destroy(NULL, 0);
-    consume_update(nayuta_session_process_key(NULL, 0, key, NULL));
-    consume_update(nayuta_session_trigger_live_convert(NULL, 0, NULL));
-    consume_update(nayuta_session_select_candidate(NULL, 0, 0, NULL));
+    consume_update(nayuta_session_process_key(NULL, 0, key, NULL, NULL));
+    consume_update(nayuta_session_trigger_live_convert(NULL, 0, NULL, NULL));
+    consume_update(nayuta_session_select_candidate(NULL, 0, 0, NULL, NULL));
     consume_update(nayuta_session_focus_out(NULL, 0));
     consume_update(nayuta_session_reset(NULL, 0));
     nayuta_ui_update_free(NULL);

@@ -8,12 +8,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{EngineError, Result};
 
-/// Learning rate.
-pub const LR: f32 = 3.0;
-/// L2 regularization.
-pub const WEIGHT_DECAY: f32 = 1e-4;
-/// Absolute weight clip.
-pub const MAX_ABS: f32 = 5.0;
+/// Learning rate (Android v0.2.23 lowered this from 3.0 to stop runaway drift).
+pub const LR: f32 = 0.1;
+/// L2 regularization (raised from 1e-4 in Android v0.2.23).
+pub const WEIGHT_DECAY: f32 = 1e-3;
+/// Absolute weight clip (lowered from 5.0 in Android v0.2.23).
+pub const MAX_ABS: f32 = 1.0;
+/// Algorithm generation; weights saved by an older generation are dropped on load.
+pub const ALGO_VERSION: u32 = 2;
 
 /// Serialized form of the learner (identical to the Android export).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +27,12 @@ pub struct OnlineLearnerState {
     #[serde(rename = "updateCount")]
     pub update_count: u64,
     pub w: Vec<f32>,
+    /// Generation of the update rule that produced `w` (0 for pre-v0.2.23 exports).
+    #[serde(rename = "algoVersion", default)]
+    pub algo_version: u32,
+    /// `scorer.onnx` generation the weights were learned against.
+    #[serde(rename = "modelSignature", default)]
+    pub model_signature: Option<String>,
 }
 
 /// SGD-updated thin layer on top of the frozen BERT scorer.
@@ -33,6 +41,8 @@ pub struct OnlineLearner {
     hidden: usize,
     w: Vec<f32>,
     update_count: u64,
+    algo_version: u32,
+    model_signature: Option<String>,
 }
 
 impl fmt::Debug for OnlineLearner {
@@ -53,25 +63,65 @@ impl OnlineLearner {
             hidden,
             w: vec![0.0; hidden],
             update_count: 0,
+            algo_version: ALGO_VERSION,
+            model_signature: None,
         }
     }
 
     /// Loads `online_learner.json` from `path`, returning a zero-initialized learner when the
     /// file is missing, unreadable, or incompatible.
+    ///
+    /// State written by an older update-rule generation (`algoVersion` below
+    /// [`ALGO_VERSION`]) is discarded and re-persisted empty, mirroring Android v0.2.23: the
+    /// pre-0.1 learning rate produced weights that skewed the scorer permanently.
     pub fn load(path: impl AsRef<Path>, hidden: usize) -> Self {
         let path = path.as_ref().to_path_buf();
         let mut learner = OnlineLearner::new(hidden, Some(path.clone()));
         let Ok(text) = std::fs::read_to_string(&path) else {
             return learner;
         };
-        if learner.import_json(&text) {
+        if !learner.import_json(&text) {
+            tracing::warn!(
+                "ignoring incompatible online learner state at {}",
+                path.display()
+            );
             return learner;
         }
-        tracing::warn!(
-            "ignoring incompatible online learner state at {}",
-            path.display()
-        );
+        if learner.algo_version != ALGO_VERSION {
+            tracing::info!(
+                "dropping online learner weights from algorithm generation {}",
+                learner.algo_version
+            );
+            learner.w.iter_mut().for_each(|v| *v = 0.0);
+            learner.update_count = 0;
+            learner.algo_version = ALGO_VERSION;
+            if let Err(e) = learner.save() {
+                tracing::warn!("failed to persist the reset online learner state: {e}");
+            }
+        }
         learner
+    }
+
+    /// Compares the loaded weights against the `scorer.onnx` generation in use and clears them
+    /// when the model changed, so features learned in the old embedding space cannot skew the new
+    /// scores. Mirrors Android's `OnlineLearner.syncModelSignature`.
+    pub fn sync_model_signature(&mut self, signature: &str) -> Result<()> {
+        if signature.is_empty() {
+            return Ok(());
+        }
+        if self.model_signature.as_deref() == Some(signature) {
+            return Ok(());
+        }
+        let stale =
+            self.model_signature.is_some() && (self.update_count > 0 || self.w.iter().any(|v| *v != 0.0));
+        if stale {
+            tracing::info!("scorer model changed; resetting online learner weights");
+            self.w.iter_mut().for_each(|v| *v = 0.0);
+            self.update_count = 0;
+        }
+        self.model_signature = Some(signature.to_string());
+        self.algo_version = ALGO_VERSION;
+        self.save()
     }
 
     /// Weight vector.
@@ -127,6 +177,8 @@ impl OnlineLearner {
             hidden: self.hidden,
             update_count: self.update_count,
             w: self.w.clone(),
+            algo_version: self.algo_version,
+            model_signature: self.model_signature.clone(),
         }
     }
 
@@ -138,7 +190,9 @@ impl OnlineLearner {
     /// Imports an Android-exported JSON document.
     ///
     /// Returns `false` (leaving the state untouched) for a wrong `type`, a `hidden` mismatch or
-    /// malformed JSON.
+    /// malformed JSON. The stored generation tag is kept, so [`OnlineLearner::load`] still drops
+    /// weights written by an older update rule; an explicit user import goes through
+    /// [`OnlineLearner::mark_current_generation`] instead.
     pub fn import_json(&mut self, json: &str) -> bool {
         let Ok(state) = serde_json::from_str::<OnlineLearnerState>(json) else {
             return false;
@@ -154,7 +208,17 @@ impl OnlineLearner {
         }
         self.w = state.w;
         self.update_count = state.update_count;
+        self.algo_version = state.algo_version;
+        self.model_signature = state.model_signature;
         true
+    }
+
+    /// Stamps the loaded weights with the current update-rule generation.
+    ///
+    /// Used after an explicit user import so the restored state is not discarded on the next
+    /// start, unlike weights that merely happen to be old.
+    pub fn mark_current_generation(&mut self) {
+        self.algo_version = ALGO_VERSION;
     }
 
     /// Writes the state atomically (temp file + rename) when a path is configured.
@@ -227,8 +291,7 @@ mod tests {
         }
         assert!(learner.w()[0] < 0.0);
         assert!(learner.w()[2] > 0.0);
-        assert!((learner.w()[0] + 1.8).abs() < 1e-5);
-        assert!((learner.w()[3] + 1.8).abs() < 1e-5);
+        assert!((learner.w()[3] + LR * 0.6).abs() < 1e-6);
     }
 
     #[test]
@@ -236,7 +299,7 @@ mod tests {
         let mut learner = OnlineLearner::new(2, None);
         let huge = vec![vec![100.0_f32, -100.0]];
         learner.update(&huge, &[0.0], 0).unwrap();
-        // grad = -phi for prob 0 / chosen 0, so w = +300 / -300 before clipping.
+        // grad = -phi for prob 0 / chosen 0, so w = +100 * LR / -100 * LR before clipping.
         assert!((learner.w()[0] - MAX_ABS).abs() < 1e-6);
         assert!((learner.w()[1] + MAX_ABS).abs() < 1e-6);
     }
@@ -293,9 +356,9 @@ mod tests {
         assert!(path.exists());
         let loaded = OnlineLearner::load(&path, 2);
         assert_eq!(loaded.update_count(), 1);
-        // grad = [-1, 1] → w = [3, -3]
-        assert!((loaded.w()[0] - 3.0).abs() < 1e-6);
-        assert!((loaded.w()[1] + 3.0).abs() < 1e-6);
+        // grad = [-1, 1] → w = [LR, -LR]
+        assert!((loaded.w()[0] - LR).abs() < 1e-6);
+        assert!((loaded.w()[1] + LR).abs() < 1e-6);
         // No stray temp files are left behind.
         let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -315,6 +378,54 @@ mod tests {
         assert!(learner.w().iter().all(|w| *w == 0.0));
         let loaded = OnlineLearner::load(&path, 2);
         assert_eq!(loaded.update_count(), 0);
+    }
+
+    #[test]
+    fn weights_from_an_older_generation_are_dropped_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("online_learner.json");
+        // A pre-v0.2.23 state: no `algoVersion`, LR=3.0 weights.
+        let legacy = r#"{"type":"nayuta-online-learner","version":1,"hidden":2,"updateCount":7,"w":[4.5,-4.5]}"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        let learner = OnlineLearner::load(&path, 2);
+        assert_eq!(learner.update_count(), 0);
+        assert!(learner.w().iter().all(|w| *w == 0.0));
+        // The reset is persisted, so the dropped weights never come back.
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(rewritten.contains("algoVersion"));
+        assert!(!rewritten.contains("4.5"));
+
+        // A current-generation state survives the load.
+        let mut current = OnlineLearner::new(2, Some(path.clone()));
+        current.update(&[vec![1.0, -1.0]], &[0.0], 0).unwrap();
+        let reloaded = OnlineLearner::load(&path, 2);
+        assert_eq!(reloaded.update_count(), 1);
+        assert!((reloaded.w()[0] - LR).abs() < 1e-6);
+    }
+
+    #[test]
+    fn changing_the_scorer_model_resets_the_learned_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("online_learner.json");
+        let mut learner = OnlineLearner::new(2, Some(path.clone()));
+        learner.update(&[vec![1.0, 1.0]], &[0.0], 0).unwrap();
+        assert_eq!(learner.update_count(), 1);
+
+        // First signature: weights are attributed to this model, nothing is dropped.
+        learner.sync_model_signature("scorer-100").unwrap();
+        assert_eq!(learner.update_count(), 1);
+
+        // Same model (e.g. after a restart): still kept.
+        learner.sync_model_signature("scorer-100").unwrap();
+        assert_eq!(learner.update_count(), 1);
+
+        // Model swapped: weights learned in the old embedding space are discarded.
+        learner.sync_model_signature("scorer-200").unwrap();
+        assert_eq!(learner.update_count(), 0);
+        assert!(learner.w().iter().all(|w| *w == 0.0));
+        let reloaded = OnlineLearner::load(&path, 2);
+        assert_eq!(reloaded.update_count(), 0);
     }
 
     #[test]

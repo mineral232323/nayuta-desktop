@@ -34,6 +34,9 @@ enum Command {
         /// Already-confirmed text preceding the reading.
         #[arg(long, default_value = "")]
         context: String,
+        /// Already-confirmed text following the reading (stage-2 right context).
+        #[arg(long, default_value = "")]
+        right_context: String,
         /// Assets directory (`dict/`, `model/`).
         #[arg(long)]
         assets: Option<PathBuf>,
@@ -52,6 +55,9 @@ enum Command {
         /// Already-confirmed text preceding the reading.
         #[arg(long, default_value = "")]
         context: String,
+        /// Already-confirmed text following the reading (stage-2 right context).
+        #[arg(long, default_value = "")]
+        right_context: String,
         /// Assets directory.
         #[arg(long)]
         assets: Option<PathBuf>,
@@ -311,13 +317,14 @@ fn print_segments(segments: &[SegmentOutput]) {
 fn cmd_convert(
     text: String,
     context: String,
+    right_context: String,
     assets: Option<PathBuf>,
     data: Option<PathBuf>,
     json: bool,
 ) -> Result<(), String> {
     let engine = load(assets, data)?;
     let started = Instant::now();
-    let candidates = engine.convert(&text, &context);
+    let candidates = engine.convert_with_right_context(&text, &context, &right_context);
     let elapsed = started.elapsed();
     if json {
         let payload = ConvertOutput {
@@ -353,13 +360,14 @@ fn cmd_convert(
 fn cmd_segments(
     text: String,
     context: String,
+    right_context: String,
     assets: Option<PathBuf>,
     data: Option<PathBuf>,
     json: bool,
 ) -> Result<(), String> {
     let engine = load(assets, data)?;
     let started = Instant::now();
-    let segments = engine.segments(&text, &context);
+    let segments = engine.segments_with_right_context(&text, &context, &right_context);
     let elapsed = started.elapsed();
     let outputs = to_segment_output(&segments);
     if json {
@@ -805,17 +813,19 @@ fn main() {
         Command::Convert {
             text,
             context,
+            right_context,
             assets,
             data,
             json,
-        } => cmd_convert(text, context, assets, data, json),
+        } => cmd_convert(text, context, right_context, assets, data, json),
         Command::Segments {
             text,
             context,
+            right_context,
             assets,
             data,
             json,
-        } => cmd_segments(text, context, assets, data, json),
+        } => cmd_segments(text, context, right_context, assets, data, json),
         Command::Repl {
             assets,
             data,

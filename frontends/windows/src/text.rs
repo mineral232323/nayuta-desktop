@@ -5,6 +5,9 @@ use nayuta_proto::{PreeditSpan, PreeditStyle};
 /// Maximum number of Unicode scalar values sent as surrounding context to the daemon.
 pub const MAX_SURROUNDING_CHARS: usize = 64;
 
+/// Number of Unicode scalar values read after the caret as the refiner's right context.
+pub const MAX_RIGHT_CONTEXT_CHARS: usize = 32;
+
 /// A single preedit span expressed in UTF-16 code-unit offsets (what TSF `ITfRange::ShiftStart`
 /// and `ITfRange::ShiftEnd` operate on).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,19 @@ pub fn surrounding_from_utf16(units: &[u16]) -> String {
     decoded
         .chars()
         .skip(total - MAX_SURROUNDING_CHARS)
+        .collect()
+}
+
+/// Decodes up to [`MAX_RIGHT_CONTEXT_CHARS`] leading Unicode scalar values of the text after the
+/// caret, stopping at the first line break (a following line is not the same sentence).
+pub fn right_context_from_utf16(units: &[u16]) -> String {
+    let decoded = String::from_utf16_lossy(units);
+    decoded
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(MAX_RIGHT_CONTEXT_CHARS)
         .collect()
 }
 

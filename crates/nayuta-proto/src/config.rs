@@ -78,6 +78,9 @@ pub struct NayutaConfig {
     /// Automatically commit an auto-switched English word and return to Japanese when kana follows.
     pub auto_return_to_japanese: bool,
     /// Learn from candidate selections on commit.
+    ///
+    /// Off by default since v0.2.23 parity: the online layer can drift the scorer away from the
+    /// model's own judgement, so it is opt-in.
     pub online_learning: bool,
     /// Automatically focus the first ambiguous segment when entering conversion.
     pub ambiguous_focus: bool,
@@ -116,7 +119,7 @@ impl Default for NayutaConfig {
             shift_latin: true,
             auto_english: AutoEnglishConfig::Auto,
             auto_return_to_japanese: true,
-            online_learning: true,
+            online_learning: false,
             ambiguous_focus: true,
             live_ambiguous_candidates: false,
             auto_user_dict: true,

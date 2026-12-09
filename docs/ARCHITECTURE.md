@@ -2,7 +2,7 @@
 
 ## 1. Goals & Platform Priority
 
-Android IME **Nayuta** (`~/products/Nayuta`, v0.2.17) の変換エンジン（`.ndict` mmap 辞書 + Bigram 誘導ビーム + 1段目文字レベル BERT + 2段目表記 Refiner BERT + オンライン学習）をデスクトップ向けマルチプラットフォーム IME として移植する。
+Android IME **Nayuta** (`~/products/Nayuta`, v0.2.23) の変換エンジン（`.ndict` mmap 辞書 + Bigram 誘導ビーム + 1段目文字レベル BERT + 2段目表記 Refiner BERT + オンライン学習）をデスクトップ向けマルチプラットフォーム IME として移植する。
 
 ### 優先順位
 1. **Linux (`fcitx5`, `ibus`)** — 最優先・本命ターゲット
@@ -54,7 +54,7 @@ nayuta-desktop/
 ├── README.md
 ├── docs/
 │   ├── ARCHITECTURE.md         # 本ドキュメント
-│   ├── ENGINE_SPEC.md          # Nayuta v0.2.17 変換コア移植仕様（100% パリティ基準）
+│   ├── ENGINE_SPEC.md          # Nayuta v0.2.23 変換コア移植仕様（100% パリティ基準）
 │   └── PROTOCOL.md             # IPC プロトコル・セッション状態機械・C ABI 仕様
 ├── crates/
 │   ├── nayuta-engine/          # 純粋変換エンジン（辞書, bigram, lattice, ONNX, オンライン学習）

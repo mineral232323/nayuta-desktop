@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 
 use crate::assets::{resolve_assets_dir, resolve_data_dir};
-use crate::bert::{BertScorer, OnlineLearner, SpanRequest, SurfaceRefiner, MAX_READ};
+use crate::bert::{
+    BertScorer, OnlineLearner, RefinerPathRequest, SpanRequest, SurfaceRefiner, MAX_READ,
+};
 use crate::bigram::BigramLM;
 use crate::dictionary::Dictionary;
 use crate::english::EnglishLexicon;
@@ -15,15 +17,49 @@ use crate::english_words::EnglishWordList;
 use crate::error::{EngineError, Result};
 use crate::lattice::{
     apply_surface_refiner, build_lattice, build_refiner_span_candidates, build_segment_candidates,
-    build_span_surfaces, compute_span_local_scores, evaluate_segment_ambiguity, hira2kata, log_softmax,
-    nbest, rerank_scored, sort_candidates_by_cost, span_bounds, Arc, ArcCandidate, BigramCost,
-    CandidateSource,
-    DictionarySource, LogProbMap, RefinerApplyResult, AMBIGUITY_MARGIN, BEAM, BETA,
-    GEN_DELTA, KEY_STRIDE, MAX_CANDIDATES, MAX_SPAN_LEN, MAX_SUGGESTIONS, REFINER_AMBIGUITY_ERR_THRESHOLD,
-    REFINER_TAU_ERR_APPLY, REFINER_TAU_MARGIN, USER_COST, WANT, WORST_LOGPROB,
+    build_span_surfaces, compute_span_local_scores, evaluate_segment_ambiguity, fuse_path_score,
+    hira2kata, log_softmax, nbest, rerank_scored, sort_candidates_by_cost, span_bounds, Arc,
+    ArcCandidate, BigramCost, CandidateSource, DictionarySource, LogProbMap, RefinerApplyResult,
+    AMBIGUITY_MARGIN, BEAM, BETA, GEN_DELTA, KEY_STRIDE, MAX_CANDIDATES, MAX_SPAN_LEN,
+    MAX_SUGGESTIONS, REFINER_AMBIGUITY_ERR_THRESHOLD, REFINER_TAU_ERR_APPLY, REFINER_TAU_MARGIN,
+    REFINER_TOP_K_PATHS, USER_COST, WANT, WORST_LOGPROB,
 };
 use crate::user_dict::UserDictionary;
 use crate::vocab::CharVocab;
+
+/// One-shot cleanup flag for homophones memorised by older auto-user-dictionary versions.
+const USER_DICT_PRUNED_V1: &str = "pruned_auto_homophones_v1";
+
+/// Surface-list depth used when deciding whether a word already exists in the system dictionary.
+const KNOWN_WORD_SURFACE_LIMIT: usize = 64;
+
+/// Whether `(reading, surface)` is already a system-dictionary / numeral / English word.
+///
+/// Android v0.2.23's `isKnownSystemWord`: those entries must not be memorised in the user
+/// dictionary, otherwise the pinned homophone freezes the model's context decision.
+fn is_known_system_word(
+    dictionary: &Dictionary,
+    english: Option<&EnglishLexicon>,
+    reading: &str,
+    surface: &str,
+) -> bool {
+    if reading.is_empty() || surface.is_empty() || surface == reading {
+        return true;
+    }
+    if crate::numeral::parse_compound(reading).as_deref() == Some(surface) {
+        return true;
+    }
+    if english.and_then(|lexicon| lexicon.lookup(reading)) == Some(surface) {
+        return true;
+    }
+    let chars: Vec<char> = reading.chars().collect();
+    let source = DictionarySource::new(dictionary, KNOWN_WORD_SURFACE_LIMIT);
+    source
+        .candidates(&chars, 0, chars.len())
+        .unwrap_or_default()
+        .iter()
+        .any(|cand| cand.surface == surface)
+}
 
 /// One word of a converted sentence.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +82,37 @@ pub trait Converter: Send + Sync {
     fn segments(&self, reading: &str, context: &str) -> Vec<Segment>;
     fn candidates_for(&self, reading: &str) -> Vec<String>;
     fn learn(&self, context: &str, reading: &str, candidates: &[String], chosen: usize);
+
+    /// Conversion that also sees the confirmed text after the cursor (Phase B/C right context).
+    ///
+    /// Implementations without right-context support fall back to [`Converter::convert`].
+    fn convert_with_right_context(
+        &self,
+        reading: &str,
+        context: &str,
+        _right_context: &str,
+    ) -> Vec<String> {
+        self.convert(reading, context)
+    }
+
+    /// Segmentation that also sees the confirmed text after the cursor.
+    fn segments_with_right_context(
+        &self,
+        reading: &str,
+        context: &str,
+        _right_context: &str,
+    ) -> Vec<Segment> {
+        self.segments(reading, context)
+    }
+
+    /// Whether a manually chosen `(reading, surface)` may be auto-registered in the user
+    /// dictionary.
+    ///
+    /// Android v0.2.23 stopped memorising system-dictionary words: pinning a homophone there
+    /// freezes the AI's context decision, so only unknown words / proper nouns are learned.
+    fn should_auto_learn_user_word(&self, _reading: &str, _surface: &str) -> bool {
+        true
+    }
 
     /// Looks up an ASCII word in the English word list, returning its canonical spelling.
     fn english_word(&self, _word: &str) -> Option<String> {
@@ -138,6 +205,7 @@ pub struct NayutaEngine {
     refiner: Option<SurfaceRefiner>,
     refiner_runtime_enabled: AtomicBool,
     learner: Mutex<Option<OnlineLearner>>,
+    online_learning_runtime_enabled: AtomicBool,
     assets_dir: PathBuf,
     data_dir: PathBuf,
 }
@@ -231,18 +299,39 @@ impl NayutaEngine {
             None
         };
 
+        // The learner is always present when the scorer exports the online tensors: whether an
+        // update is actually applied is the runtime `online_learning` flag's decision, so the
+        // setting can be toggled without restarting the daemon.
         let online_learning = config
             .online_learning_enabled
-            .unwrap_or_else(|| env_flag("NAYUTA_ONLINE_LEARNING", true));
-        let learner = match (&scorer, online_learning) {
-            (Some(scorer), true) => Some(OnlineLearner::load(
-                data_dir.join("online_learner.json"),
-                scorer.hidden(),
-            )),
+            .unwrap_or_else(|| env_flag("NAYUTA_ONLINE_LEARNING", false));
+        let learner = match &scorer {
+            Some(scorer) if scorer.supports_online_learning() => {
+                let mut learner =
+                    OnlineLearner::load(data_dir.join("online_learner.json"), scorer.hidden());
+                if let Err(e) = learner.sync_model_signature(&scorer.model_signature()) {
+                    tracing::warn!("failed to reconcile the online learner with the scorer: {e}");
+                }
+                Some(learner)
+            }
             _ => None,
         };
 
-        let user_dict = UserDictionary::open(data_dir.join("user_dict.tsv"))?;
+        let mut user_dict = UserDictionary::open(data_dir.join("user_dict.tsv"))?;
+        // One-shot cleanup of homophones that older versions memorised automatically; unknown
+        // words and proper nouns the user really typed stay in place.
+        {
+            let known = |reading: &str, surface: &str| {
+                is_known_system_word(&dictionary, english.as_ref(), reading, surface)
+            };
+            match user_dict.prune_once(USER_DICT_PRUNED_V1, known) {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!("pruned {removed} auto-learned system words from the user dictionary")
+                }
+                Err(e) => tracing::warn!("failed to prune the user dictionary: {e}"),
+            }
+        }
         let user_en_words = data_dir.join("en_words.txt");
         let english_words = EnglishWordList::build(english.as_ref(), Some(&user_en_words));
         tracing::info!("english word list loaded: {} words", english_words.len());
@@ -259,6 +348,7 @@ impl NayutaEngine {
             refiner_runtime_enabled: AtomicBool::new(refiner.is_some()),
             refiner,
             learner: Mutex::new(learner),
+            online_learning_runtime_enabled: AtomicBool::new(online_learning),
             assets_dir,
             data_dir,
         })
@@ -304,6 +394,17 @@ impl NayutaEngine {
     /// Whether stage-2 `SurfaceRefiner` reranking is currently active.
     pub fn is_surface_refiner_enabled(&self) -> bool {
         self.refiner.is_some() && self.refiner_runtime_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables online learning at runtime (learning is skipped when off).
+    pub fn set_online_learning_enabled(&self, enabled: bool) {
+        self.online_learning_runtime_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether online learning is currently applied to confirmed conversions.
+    pub fn is_online_learning_enabled(&self) -> bool {
+        self.lock_learner().is_some() && self.online_learning_runtime_enabled.load(Ordering::Relaxed)
     }
 
     /// Whether the loaded scorer supports online learning (`w`/`extra`/`phi` tensors).
@@ -423,6 +524,9 @@ impl NayutaEngine {
                 "invalid online learner JSON (type or hidden dimension mismatch)",
             ));
         }
+        // An explicit import is trusted as-is, even when the file predates the current
+        // update-rule generation.
+        learner.mark_current_generation();
         learner.save()?;
         Ok(learner.update_count())
     }
@@ -499,7 +603,7 @@ impl NayutaEngine {
         self.dictionary.max_reading_length().min(MAX_SPAN_LEN)
     }
 
-    fn ranked_paths(&self, reading: &str, context: &str) -> RankedPaths {
+    fn ranked_paths(&self, reading: &str, context: &str, right_context: &str) -> RankedPaths {
         let chars: Vec<char> = reading.chars().collect();
         if chars.is_empty() {
             return RankedPaths {
@@ -543,7 +647,16 @@ impl NayutaEngine {
                 refiner: None,
             };
         };
-        match self.rerank_paths(scorer, context, reading, &chars, &source, paths.clone(), lm) {
+        match self.rerank_paths(
+            scorer,
+            context,
+            right_context,
+            reading,
+            &chars,
+            &source,
+            paths.clone(),
+            lm,
+        ) {
             Ok(ranked) => ranked,
             Err(e) => {
                 tracing::warn!("rerank failed ({e}); using unigram order");
@@ -561,6 +674,7 @@ impl NayutaEngine {
         &self,
         scorer: &BertScorer,
         context: &str,
+        right_context: &str,
         reading: &str,
         chars: &[char],
         source: &DictionarySource<'_>,
@@ -589,12 +703,15 @@ impl NayutaEngine {
             })
             .collect();
 
-        let weights = {
+        // The thin layer only corrects the scorer while online learning is enabled.
+        let weights = if self.online_learning_runtime_enabled.load(Ordering::Relaxed) {
             let guard = self.lock_learner();
             guard
                 .as_ref()
                 .map(|learner| learner.w().to_vec())
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let raw = scorer.score(context, reading, &requests, MAX_CANDIDATES, &weights)?;
 
@@ -622,14 +739,13 @@ impl NayutaEngine {
                 refiner: None,
             });
         };
-        let Some((_, best)) = stage1.first() else {
-            return Ok(RankedPaths {
-                paths: Vec::new(),
-                logp: Some(logp),
-                refiner: None,
-            });
-        };
-        if best.is_empty() {
+        let top_paths: Vec<(i32, Vec<Arc>)> = stage1
+            .iter()
+            .take(REFINER_TOP_K_PATHS)
+            .filter(|(_, path)| !path.is_empty())
+            .cloned()
+            .collect();
+        if top_paths.is_empty() {
             return Ok(RankedPaths {
                 paths: stage1.into_iter().map(|(_, path)| path).collect(),
                 logp: Some(logp),
@@ -637,34 +753,48 @@ impl NayutaEngine {
             });
         }
 
-        let best = best.clone();
-        let span_cands: Vec<Vec<ArcCandidate>> = best
-            .iter()
-            .map(|a| {
-                let mut base_cands = source.candidates(chars, a.start, a.end).unwrap_or_default();
-                if a.end - a.start >= 2 && base_cands.len() < refiner.max_candidates() {
-                    let span_read: String = chars[a.start..a.end].iter().collect();
-                    if let Some(num_surf) = crate::numeral::parse_compound(&span_read) {
-                        if !base_cands.iter().any(|c| c.surface == num_surf) {
-                            base_cands.push(ArcCandidate::new(
-                                num_surf,
-                                crate::numeral::DEFAULT_NUMERAL_COST,
-                            ));
+        // Build the candidate list, local `s1` scores and readings for every top path so the
+        // model can compare them in one batch (Phase C).
+        let mut path_span_cands: Vec<Vec<Vec<ArcCandidate>>> = Vec::with_capacity(top_paths.len());
+        let mut path_s1_scores: Vec<Vec<Vec<f32>>> = Vec::with_capacity(top_paths.len());
+        let mut path_requests: Vec<RefinerPathRequest> = Vec::with_capacity(top_paths.len());
+        for (_, cand_path) in &top_paths {
+            let span_cands: Vec<Vec<ArcCandidate>> = cand_path
+                .iter()
+                .map(|a| {
+                    let mut base_cands = source.candidates(chars, a.start, a.end).unwrap_or_default();
+                    if a.end - a.start >= 2 && base_cands.len() < refiner.max_candidates() {
+                        let span_read: String = chars[a.start..a.end].iter().collect();
+                        if let Some(num_surf) = crate::numeral::parse_compound(&span_read) {
+                            if !base_cands.iter().any(|c| c.surface == num_surf) {
+                                base_cands.push(ArcCandidate::new(
+                                    num_surf,
+                                    crate::numeral::DEFAULT_NUMERAL_COST,
+                                ));
+                            }
                         }
                     }
-                }
-                build_refiner_span_candidates(a, &base_cands, refiner.max_candidates())
-            })
-            .collect();
-        let s1 = compute_span_local_scores(&best, &span_cands, lm, Some(&logp), BETA);
-        let surfaces: Vec<String> = best.iter().map(|a| a.surface.clone()).collect();
-        let candidates: Vec<Vec<String>> = span_cands
-            .iter()
-            .map(|cands| cands.iter().map(|c| c.surface.clone()).collect())
-            .collect();
+                    build_refiner_span_candidates(a, &base_cands, refiner.max_candidates())
+                })
+                .collect();
+            let s1 = compute_span_local_scores(cand_path, &span_cands, lm, Some(&logp), BETA);
+            path_requests.push(RefinerPathRequest {
+                surfaces: cand_path.iter().map(|a| a.surface.clone()).collect(),
+                span_readings: cand_path
+                    .iter()
+                    .map(|a| chars[a.start.min(chars.len())..a.end.min(chars.len())].iter().collect())
+                    .collect(),
+                candidates: span_cands
+                    .iter()
+                    .map(|cands| cands.iter().map(|c| c.surface.clone()).collect())
+                    .collect(),
+            });
+            path_span_cands.push(span_cands);
+            path_s1_scores.push(s1);
+        }
 
-        let output = match refiner.refine(context, &surfaces, &candidates) {
-            Ok(output) => output,
+        let outputs = match refiner.refine_batch(context, right_context, &path_requests) {
+            Ok(outputs) => outputs,
             Err(e) => {
                 tracing::warn!("stage 2 refiner failed ({e}); using stage 1");
                 return Ok(RankedPaths {
@@ -674,21 +804,60 @@ impl NayutaEngine {
                 });
             }
         };
-        let applied = apply_surface_refiner(
-            &best,
-            &span_cands,
-            &s1,
-            &output.err_probs,
-            &output.cand_logits,
-            refiner.gamma_cand(),
-            REFINER_TAU_ERR_APPLY,
-            REFINER_TAU_MARGIN,
-            USER_COST,
-        );
+        if outputs.len() < top_paths.len() {
+            return Ok(RankedPaths {
+                paths: stage1.into_iter().map(|(_, path)| path).collect(),
+                logp: Some(logp),
+                refiner: None,
+            });
+        }
+
+        let (w_cost, w_head, w_err, w_cand) = refiner.path_weights();
+        let mut best_idx = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut best_applied: Option<RefinerApplyResult> = None;
+        for (idx, (cost_centi, cand_path)) in top_paths.iter().enumerate() {
+            let output = &outputs[idx];
+            let applied = apply_surface_refiner(
+                cand_path,
+                &path_span_cands[idx],
+                &path_s1_scores[idx],
+                &output.err_probs,
+                &output.cand_logits,
+                refiner.gamma_cand(),
+                REFINER_TAU_ERR_APPLY,
+                REFINER_TAU_MARGIN,
+                USER_COST,
+            );
+            let score = fuse_path_score(
+                cand_path,
+                &path_span_cands[idx],
+                &output.err_logits,
+                &output.cand_logits,
+                (*cost_centi as f32) / 100.0,
+                output.path_logit,
+                w_cost,
+                w_head,
+                w_err,
+                w_cand,
+            );
+            if best_applied.is_none() || score > best_score {
+                best_score = score;
+                best_idx = idx;
+                best_applied = Some(applied);
+            }
+        }
+        let Some(applied) = best_applied else {
+            return Ok(RankedPaths {
+                paths: stage1.into_iter().map(|(_, path)| path).collect(),
+                logp: Some(logp),
+                refiner: None,
+            });
+        };
 
         let mut merged: Vec<Vec<Arc>> = Vec::with_capacity(stage1.len() + 1);
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        if applied.repaired_count > 0 {
+        if best_idx > 0 || applied.repaired_count > 0 {
             let key = join_surfaces(&applied.path);
             if seen.insert(key) {
                 merged.push(applied.path.clone());
@@ -709,8 +878,8 @@ impl NayutaEngine {
     }
 
     /// Runs the pipeline and returns the ranked candidate sentences.
-    fn ranked_sentences(&self, reading: &str, context: &str) -> Vec<String> {
-        self.ranked_paths(reading, context)
+    fn ranked_sentences(&self, reading: &str, context: &str, right_context: &str) -> Vec<String> {
+        self.ranked_paths(reading, context, right_context)
             .paths
             .iter()
             .map(|path| join_surfaces(path))
@@ -719,7 +888,11 @@ impl NayutaEngine {
 
     /// Softmax over `logits + extra`.
     fn learn_span(&self, context: &str, reading: &str, candidates: &[String], chosen: usize) {
-        if reading.is_empty() || candidates.is_empty() || chosen >= candidates.len() {
+        if !self.online_learning_runtime_enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        // A single candidate carries no preference signal; Android skips those too.
+        if reading.is_empty() || candidates.len() < 2 || chosen >= candidates.len() {
             return;
         }
         if candidates.len() > MAX_CANDIDATES {
@@ -780,10 +953,19 @@ fn span_of(chars: &[char], arc: &Arc) -> String {
 
 impl Converter for NayutaEngine {
     fn convert(&self, reading: &str, context: &str) -> Vec<String> {
+        self.convert_with_right_context(reading, context, "")
+    }
+
+    fn convert_with_right_context(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+    ) -> Vec<String> {
         if reading.is_empty() {
             return Vec::new();
         }
-        let ranked = self.ranked_sentences(reading, context);
+        let ranked = self.ranked_sentences(reading, context, right_context);
         let mut out: Vec<String> = Vec::new();
         for sentence in ranked {
             if out.len() >= MAX_SUGGESTIONS {
@@ -811,10 +993,19 @@ impl Converter for NayutaEngine {
     }
 
     fn segments(&self, reading: &str, context: &str) -> Vec<Segment> {
+        self.segments_with_right_context(reading, context, "")
+    }
+
+    fn segments_with_right_context(
+        &self,
+        reading: &str,
+        context: &str,
+        right_context: &str,
+    ) -> Vec<Segment> {
         if reading.is_empty() {
             return Vec::new();
         }
-        let ranked = self.ranked_paths(reading, context);
+        let ranked = self.ranked_paths(reading, context, right_context);
         let Some(best) = ranked.paths.first() else {
             return Vec::new();
         };
@@ -922,6 +1113,13 @@ impl Converter for NayutaEngine {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .has_prefix(prefix)
+    }
+
+    fn should_auto_learn_user_word(&self, reading: &str, surface: &str) -> bool {
+        if reading.is_empty() || surface.is_empty() {
+            return false;
+        }
+        !is_known_system_word(&self.dictionary, self.english.as_ref(), reading, surface)
     }
 
     fn remember_user_entry(&self, reading: &str, surface: &str) {
@@ -1046,6 +1244,71 @@ mod tests {
             .map(|s| s.candidates[0].clone())
             .collect();
         assert!(engine.convert("きょうは", "").contains(&joined));
+    }
+
+    #[test]
+    fn auto_user_dict_skips_words_the_system_dictionary_already_knows() {
+        let fixture = fixture();
+        let engine = engine(&fixture);
+
+        // Existing dictionary words, numerals and the bare reading must not be memorised:
+        // pinning them would freeze the model's context decision.
+        assert!(!engine.should_auto_learn_user_word("きょう", "今日"));
+        assert!(!engine.should_auto_learn_user_word("きょう", "京"));
+        assert!(!engine.should_auto_learn_user_word("さんびゃく", "300"));
+        assert!(!engine.should_auto_learn_user_word("きょう", "きょう"));
+        // Unknown words and proper nouns still are.
+        assert!(engine.should_auto_learn_user_word("きょう", "強"));
+        assert!(engine.should_auto_learn_user_word("たろう", "太郎"));
+        assert!(!engine.should_auto_learn_user_word("", "太郎"));
+    }
+
+    #[test]
+    fn right_context_conversion_matches_the_plain_path_without_a_model() {
+        let fixture = fixture();
+        let engine = engine(&fixture);
+        assert_eq!(
+            engine.convert_with_right_context("きょうは", "あ", "です。"),
+            engine.convert("きょうは", "あ")
+        );
+        assert_eq!(
+            engine.segments_with_right_context("きょうは", "", "です").len(),
+            engine.segments("きょうは", "").len()
+        );
+    }
+
+    #[test]
+    fn one_shot_user_dictionary_cleanup_removes_known_homophones_once() {
+        let fixture = fixture();
+        // Simulate a user dictionary written by a version that memorised every manual pick.
+        std::fs::write(
+            fixture.data.join("user_dict.tsv"),
+            "きょう\t京\nきょう\t強\n",
+        )
+        .unwrap();
+
+        let engine = engine(&fixture);
+        assert_eq!(
+            engine.user_dict_all_entries(),
+            vec![("きょう".to_string(), "強".to_string())],
+            "the dictionary homophone is dropped, the unknown word stays"
+        );
+        assert!(fixture.data.join("user_dict.tsv.flags").exists());
+
+        // A word the user re-adds afterwards is kept: the cleanup only runs once.
+        assert!(engine.add_user_entry("きょう", "京").unwrap());
+        let reopened = open_engine(Some(&fixture.assets), Some(&fixture.data)).unwrap();
+        assert_eq!(reopened.user_dict_len(), 2);
+    }
+
+    #[test]
+    fn online_learning_defaults_to_off_and_only_trains_when_enabled() {
+        let fixture = fixture();
+        let engine = engine(&fixture);
+        assert!(!engine.is_online_learning_enabled());
+        engine.set_online_learning_enabled(true);
+        // Without a scorer there is no learner, so the toggle stays off.
+        assert!(!engine.is_online_learning_enabled());
     }
 
     #[test]
