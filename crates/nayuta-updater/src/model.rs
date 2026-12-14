@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// Default GitHub repository hosting desktop releases.
-pub const DEFAULT_REPO: &str = "mineral232323/nayuta-desktop";
+pub const DEFAULT_REPO: &str = "mineral232323/nayuta";
 /// Default GitHub REST API base URL.
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 /// Default GitHub web base URL (Atom feed + release downloads).

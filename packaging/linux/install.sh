@@ -4,7 +4,7 @@
 # Two ways to run it:
 #
 #   1. One-liner (downloads the latest release tarball, no sudo, installs into ~/.local):
-#        curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/packaging/linux/install.sh | bash
+#        curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/main/packaging/linux/install.sh | bash
 #        curl -fsSL .../install.sh | bash -s -- --system       # /usr/local, needs sudo
 #
 #   2. From an unpacked tarball (the files sit next to this script):
@@ -26,7 +26,7 @@
 
 set -euo pipefail
 
-REPO="${NAYUTA_REPO:-mineral232323/nayuta-desktop}"
+REPO="${NAYUTA_REPO:-mineral232323/nayuta}"
 # Base URL of the release downloads; overridable so the installer can be exercised against a local
 # file server (or a mirror) without publishing anything.
 RELEASE_BASE="${NAYUTA_RELEASE_BASE:-https://github.com/$REPO/releases}"
@@ -58,7 +58,7 @@ Usage: install.sh [options]
   -h, --help          show this help
 
 Environment:
-  NAYUTA_REPO         GitHub owner/repo to download from (default mineral232323/nayuta-desktop)
+  NAYUTA_REPO         GitHub owner/repo to download from (default mineral232323/nayuta)
   NAYUTA_RELEASE_BASE base URL for downloads (default https://github.com/$NAYUTA_REPO/releases)
   NAYUTA_SUDO         command used for --system when not root (default: sudo)
 EOF
@@ -145,14 +145,39 @@ log "installing into $PREFIX"
 # looked up: `gh` when present, the API next, and the releases Atom feed last (it has no rate
 # limit, and a bare curl one-liner cannot assume `gh` exists).
 latest_release_tag() {
+  local api_url="https://api.github.com/repos/$REPO/releases?per_page=30"
   local tag=""
   if command -v gh >/dev/null 2>&1; then
-    tag="$(gh api "repos/$REPO/releases?per_page=1" --jq '.[0].tag_name' 2>/dev/null)" || tag=""
+    tag="$(gh api "repos/$REPO/releases?per_page=30" \
+      --jq "[.[] | select(.draft != true) | select([.assets[]?.name] | index(\"$ASSET_NAME\"))] | .[0].tag_name // empty" \
+      2>/dev/null)" || tag=""
   fi
-  if [ -z "$tag" ]; then
+  if [ -z "$tag" ] && command -v python3 >/dev/null 2>&1; then
     tag="$(curl -fsL --retry 3 \
       -H 'Accept: application/vnd.github+json' -H 'User-Agent: nayuta-install' \
-      "https://api.github.com/repos/$REPO/releases?per_page=1" 2>/dev/null |
+      "$api_url" 2>/dev/null |
+      python3 -c '
+import json
+import sys
+
+asset = sys.argv[1]
+try:
+    releases = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for rel in releases:
+    if rel.get("draft"):
+        continue
+    if any(a.get("name") == asset for a in rel.get("assets") or []):
+        print(rel.get("tag_name") or "")
+        break
+' "$ASSET_NAME" 2>/dev/null)" || tag=""
+  fi
+  if [ -z "$tag" ]; then
+    # python3 が無い／JSON が想定外のときの予備経路。アセットでは絞れないので先頭の tag を採る。
+    tag="$(curl -fsL --retry 3 \
+      -H 'Accept: application/vnd.github+json' -H 'User-Agent: nayuta-install' \
+      "$api_url" 2>/dev/null |
       sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)" || tag=""
   fi
   if [ -z "$tag" ]; then

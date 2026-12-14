@@ -19,7 +19,7 @@ BUNDLE="$REPO_ROOT/dist/nayuta-linux-x64"
 OUT_DIR="$REPO_ROOT/dist"
 VERSION="${NAYUTA_VERSION:-}"
 MAINTAINER="${NAYUTA_MAINTAINER:-Nayuta project <nayuta@example.invalid>}"
-HOMEPAGE="${NAYUTA_HOMEPAGE:-https://github.com/mineral232323/nayuta-desktop}"
+HOMEPAGE="${NAYUTA_HOMEPAGE:-https://github.com/mineral232323/nayuta}"
 
 while [ $# -gt 0 ]; do
   case "$1" in

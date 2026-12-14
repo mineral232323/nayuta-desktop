@@ -336,7 +336,7 @@ fn apply_staged_asset(
             }
             let _ = std::fs::remove_dir_all(staging);
             let cmd = format!(
-                "curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta-desktop/main/packaging/linux/install.sh | bash -s -- --system --force --version {}",
+                "curl -fsSL https://raw.githubusercontent.com/mineral232323/nayuta/main/packaging/linux/install.sh | bash -s -- --system --force --version {}",
                 latest.tag_name
             );
             Ok(UpdateApplyResult {
